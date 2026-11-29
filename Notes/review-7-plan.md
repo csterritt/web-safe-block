@@ -15,7 +15,7 @@ Rules that apply to every item (from `AGENTS.md`):
 - Use `jj` for version control, not `git`.
 - When the work is done, write `Notes/review-7-notes.md` in the same style as `review-6-notes.md`: decisions made, and what was left alone on purpose.
 
-Suggested order: 6 → 1 → 2 → 4 → 5+3 (they share a body wrapper) → 7 → 8 → 10 → 9. Items 6 and 1 change config and protocol, so it is best to land them before the smaller fixes. That way existing deployments only have to update once.
+Suggested order: 6 → 1 → 2 → 4 → 5+3 (they share the response body wrapper; item 3's request-body wrapper hooks into it) → 7 → 8 → 10 → 9. Items 6 and 1 change config and protocol, so it is best to land them before the smaller fixes. That way existing deployments only have to update once.
 
 ---
 
@@ -185,63 +185,113 @@ C and B are rejected for the reasons above.
 
 ### Checking the claim
 
-Partly overstated. Check it with a test before relying on it.
+I tested this. The review gets the mechanism wrong for the common case, but the experiment turned up a different real hole, and confirms the response-side claim.
 
-- In `forward`, the permit is a local variable and `state.client.request(req)` is wrapped in `upstream_response_timeout` (60 s). An upstream that waits for the whole body before replying (most do) returns 504 after 60 s, and the permit is dropped. So the review's "occupies an upstream slot indefinitely" is wrong for that common case.
-- The slot can only be held without limit when the upstream sends response headers *before* it has consumed the body (early response or streaming echo) and then keeps sending response frames.
-- Open question: when the response future is dropped on timeout, does hyper-util's client connection task stop sending the request body? If not, the upstream *connection* (not the permit) and the downstream read stay alive until the client finishes. Settle this with the test below.
-- A related limitation the review didn't mention: because `upstream_response_timeout` starts before the body is sent, any legitimate upload that takes more than 60 s already fails with 504 when the upstream waits for the full body.
-- Permits (256) are more than `max_connections` (100), and HTTP/1 runs one request per connection at a time. So pinning wears out client connections before it wears out permits.
+**How it was tested.** `tests/item3_probe.rs` has six observation-only scenarios. Each one:
+- uses a raw-TCP client and a raw-TCP fake upstream, with every read, write and EOF logged with a timestamp;
+- runs a permit probe that sends a GET every 100 ms;
+- uses `Limits { max_upstream_requests: 1, upstream_response_timeout: 500ms, upstream_body_idle_timeout: 1s }`.
 
-The response-side claim is correct: `IdleTimeoutBody` resets on every frame, so one byte every 59 s keeps the exchange alive indefinitely.
+Run with `cargo test --test item3_probe -- --nocapture --test-threads=1`. It ran on Linux with rustc 1.100.1 and the locked hyper 1.12.0 / hyper-util 0.1.21. Two runs matched to within about 30 ms.
+
+Every scenario except S5 POSTs with `Content-Length: 1000`; S5 is a GET.
+
+| # | Upstream behaviour | Client upload | What happened |
+|---|---|---|---|
+| S1 | Waits for the whole body | 10 bytes, then stalls; writes more at 1.5 s and 2.5 s | **504 at 500 ms after the request.** At the same moment the gate closed the upstream connection (upstream saw EOF) and the client connection (client saw EOF). Permit free at the next probe (~35 ms later). The bytes written after the 504 never reached the upstream; the later write got `EPIPE`. |
+| S2 | Waits for the whole body | 1 byte every 100 ms (upload making progress) | Bytes reached the upstream as sent, then **504 at 500 ms after the request anyway**. Both connections closed and the permit was freed, as in S1. |
+| S3 | Sends a complete `200 ok` straight away, without reading the body | 10 bytes, then more at 1.5 s and 2.5 s | Client got the 200 at once. **The permit was free at the first probe.** The connections closed at 2.5 s, but only because the test client half-closed its socket when its last write finished. That is a harness artifact, so see S3b. |
+| S3b | Same as S3 | 10 bytes, then 100 bytes at 1.5, 2.5, 4 and 6 s; socket left open for the whole 8 s | **The gate closed nothing.** Every later body write was forwarded to upstream connection 1 for the full 8 s (410 of 1000 bytes delivered). The permit was free from about 190 ms. All probe requests went to a *second* upstream connection that hyper opened, because connection 1 was still busy streaming the request body. |
+| S4 | Starts a chunked 200 straight away; one 1-byte chunk every 300 ms | 10 bytes, then stalls | **The permit stayed taken for the whole 4 s** while chunks kept flowing; the 1 s body idle timeout never fired. When the client disconnected at 4 s, both connections closed at once and the permit was freed within about 70 ms. |
+| S5 | Same drip as S4 | GET, no body | Same as S4: the permit stayed taken until the client disconnected. |
+
+**What this shows:**
+
+1. **Stalled or slow uploads to an upstream that buffers the body are bounded already (S1, S2).** `upstream_response_timeout` frees the permit, closes both connections, and hyper stops forwarding the body as soon as the response future is dropped. That answers the open question from the first draft of this plan: cancellation works. The review's "pins an upstream slot indefinitely" is wrong for this case, which is the common one.
+
+2. **New hole: if the upstream replies early, the rest of the request body is forwarded with no limit (S3b).** Once the response is complete, the permit goes back to the pool, yet hyper keeps the client connection and the upstream connection open for as long as the client keeps trickling body bytes, at any rate.
+
+   An authenticated client can repeat this to:
+   - hold up to `max_connections` (100) client connections;
+   - hold the same number of upstream connections that `max_upstream_requests` doesn't count, so the permit cap stops bounding upstream connections (hyper opens a new connection for every following request).
+
+   This is the actual resource hole behind the review's finding, but its mechanism is different from what the review describes. It needs a valid session and an upstream that replies before reading the whole body. That is common for error replies (401, 413, redirects), and an untrusted upstream can do it on purpose.
+
+3. **The response-side claim is confirmed (S4, S5).** A response that keeps dripping holds the permit and both connections until the client goes away. What the upload is doing doesn't matter.
+
+4. **Upload limitation confirmed (S2).** `upstream_response_timeout` counts from the start of the request, not from the end of the upload. Any upload that takes more than 60 s to an upstream that buffers the body fails with 504, even when it is making steady progress.
+
+5. **`max_upstream_requests` (256) vs `max_connections` (100).** Each in-flight upstream request still comes from one client connection, so permits are never the scarce resource. The finding from (2) adds that upstream connections can outlive their permit.
 
 ### Options
 
-**A. Idle timeout on the proxied request body (recommended).**
-Generalize `IdleTimeoutBody` into a generic `ProxyBody<B>`:
-- the permit becomes optional;
-- the timeout error kind and message are configurable;
-- trailers are dropped (item 5 reuses this wrapper).
+**D. End the request body once the response is finished or dropped (recommended).**
+This fixes hole (2) directly.
 
-Wrap the incoming request body before `client.request`. A timeout ends the body with an error, hyper aborts the upstream request, and the handler returns. Map a body-timeout error to 408 rather than 502. To tell it apart, use a dedicated error type and walk `source()`, the same pattern as `LengthLimitError` in `login_body_deadline`.
-
-Use a new `Limits` field, `request_body_idle_timeout` (60 s).
+How:
+- Wrap the client's request body in a small `RequestBody` wrapper that also holds a `tokio::sync::oneshot::Receiver<()>`.
+- The response body wrapper (`IdleTimeoutBody`) owns the matching `Sender`.
+- When the response body finishes or is dropped (completed, client disconnected, idle timeout, or `forward` returning early on an error), the `Sender` is dropped. The receiver then resolves, and `RequestBody::poll_frame` ends the stream with an error.
+- Hyper then aborts the upstream request and closes that upstream connection. Dropping the unread client body makes hyper's server close the client connection. S1 shows both of those mechanisms already work after a 504.
 
 Does it make sense? Yes:
-- It's cheap.
-- It fixes the case where the upstream replies early.
-- It makes the contract explicit instead of relying on whatever the upstream does.
+- Once an HTTP/1.1 response is complete, the exchange is over for the client. The rest of the upload has no reader that matters.
+- Closing the connection when an upstream answers early is normal reverse-proxy behaviour.
+- It ties every upstream connection's lifetime to a permit-holding response again.
+- It is a small, testable change. It needs no new limit and no new setting.
 
-**B. Start the response-header timeout only after the request body has finished.**
-This fixes the "upload longer than 60 s" limitation: the body wrapper signals end-of-stream through a `oneshot`, and the handler `select!`s on it. Idle timeouts (A) then cover the upload phase.
+To check while implementing: when the request body ends with an error after the response is already complete, make sure hyper doesn't log noise or retry. Upstream errors after the response come back through the client connection task, not through `forward`'s `eprintln!`. Check stderr in the test.
 
-Does it make sense? Yes, but it adds complexity. Do it only if A alone feels too restrictive. Recommendation: do A now, document the 60-second end-to-end limit for uploads to upstreams that buffer, and list B in the notes as possible follow-up work.
+**A. Idle timeout on the proxied request body.**
+Now that the experiment has been run, this is **not needed on its own**:
+- with no response yet, the upload phase is already bounded by `upstream_response_timeout` (S1, S2);
+- after the response is finished, D ends the body;
+- while a response is still streaming, the permit is held by the response, and C is what bounds that.
 
-**C. Maximum total exchange duration.**
-An absolute deadline in `ProxyBody` for the response.
+A request idle timeout also wouldn't stop a client that drips one byte just inside the timeout. A only becomes necessary together with B (below). Rejected as a standalone fix.
 
-Does it make sense? It is useful, but a fixed default breaks SSE and long downloads, and slot pinning needs an *authenticated* user. Recommendation: add `Limits::upstream_exchange_max: Option<Duration>` with default `None`, and document that streaming responses can hold a connection slot indefinitely. This makes the bound something you choose on purpose rather than one that doesn't exist.
+**B. Start the response-header timeout after the request body has finished (together with A).**
+This fixes the confirmed limitation (4), uploads over 60 s, while A bounds stalled uploads.
+
+Cost:
+- an end-of-body signal from the request wrapper to `forward`, with `forward` `select!`-ing on it;
+- a new `request_body_idle_timeout`.
+
+Even then a slow drip is bounded only by the idle timeout, not by a total limit. Recommendation: not now. Document the 60-second end-to-end limit for uploads to upstreams that buffer the body, and keep B + A as follow-up work if large uploads over slow links turn out to matter.
+
+**C. Opt-in maximum total exchange duration.**
+An absolute deadline in the response body wrapper (`Limits::upstream_exchange_max: Option<Duration>`, default `None`). This bounds (3).
+
+Does it make sense? Yes, as opt-in. A fixed default would break SSE and long downloads, and pinning needs an authenticated session. With `None`, document that a streaming response can hold a permit and a connection for as long as the upstream keeps sending at least one frame per idle timeout (60 s).
 
 ### Recommendation
 
-A + C (opt-in, default `None`) + docs. B goes in the notes as possible follow-up work.
+D + C (opt-in, default `None`) + docs. A on its own is rejected; B + A goes in `review-7-notes.md` as possible follow-up work. This replaces the first draft's recommendation (A + C), which was based on the hypothesis the experiment disproved.
 
 ### Tests
 
-These are raw-socket integration tests that need a logged-in session cookie.
+Turn the probe scenarios into asserting tests in `tests/proxy.rs` (raw sockets, logged-in cookie, `max_upstream_requests: 1`, short timeouts). Then delete `tests/item3_probe.rs`. It was a one-off experiment, and its helpers duplicate the ones in `tests/proxy.rs`.
 
-1. Headers with `Content-Length: 1000` and then silence:
-   - with an upstream that waits for the body: the gate answers within the timeout (shorten it via test `Limits`), and the permit is freed (a following request succeeds even when `max_upstream_requests = 1`);
-   - with an upstream that responds early: same expectations.
+1. **S1 regression (current behaviour, keep it):** an upstream that buffers the body plus a stalled upload gives 504 within the timeout; the upstream sees EOF; the client connection is closed; the permit is free (a following request gets 200); body bytes sent after the 504 never reach the upstream.
+2. **S2 regression:** a dripped upload still gets 504 at the response timeout. This records the 60-second end-to-end upload limit; if B is ever done, the test changes.
+3. **S3b, the fix for D:** an upstream that replies early plus a client that keeps its socket open and writes again after 1 s. Assert:
+   - the client connection is closed shortly after the response completes (well under 1 s);
+   - the upstream connection sees EOF;
+   - the later bytes never reach the upstream;
+   - no stray stderr line.
 
-   Also record what happens to the upstream connection. This answers the hyper cancellation question above.
-2. A body dripped just inside the idle timeout completes.
-3. A chunked body works the same way.
-4. With `upstream_exchange_max = Some(short)`, a response that sends small frames forever is cut off, and the permit is freed.
+   This test fails on the current code: S3b showed the bytes being forwarded for 8 s.
+4. **Early reply, upload complete:** the same upstream with the body already fully sent before the response. Keep-alive behaviour is unchanged: the next request on the same client connection works. This guards against D tearing down normal exchanges.
+5. **C:** with `upstream_exchange_max = Some(1s)`, an S5-style dripping response is cut off and the permit is freed within the bound. With `None`, no test; it is documented behaviour.
 
 ### Docs
 
-README cost-model paragraph: request-body idle timeout, the upload end-to-end limit, and the fact that streaming exchanges are unlimited by default.
+README cost-model paragraph:
+- an upload has to finish, and response headers arrive, within 60 s of the start of the request;
+- an early upstream reply ends the rest of the upload and closes the connection;
+- streaming responses are unlimited unless `upstream_exchange_max` is set.
+
+Update the matching atlas text in `data.mjs`.
 
 ---
 
@@ -255,7 +305,7 @@ Confirmed. `state.rs` builds the client without calling `http1_max_buf_size`. hy
 
 There is no separate byte cap for response headers, so the buffer cap is the control.
 
-Correction to the review's arithmetic: concurrent upstream requests are capped by `max_connections` (100), not by `max_upstream_requests` (256), because each comes from one HTTP/1 client connection. The worst case is therefore about 100 × 400 KiB ≈ 40 MiB in flight, plus up to 32 idle pooled connections that may keep their grown buffers. That is still far too much for the ~67 MiB target, so the finding stands.
+Correction to the review's arithmetic: concurrent upstream requests are capped by `max_connections` (100), not by `max_upstream_requests` (256), because each comes from one HTTP/1 client connection. (The item 3 experiment found that an upstream connection can outlive its permit after an early reply, but it is still tied to one client connection, so the 100 bound holds. Item 3's fix D also ties it back to the response.) The worst case is therefore about 100 × 400 KiB ≈ 40 MiB in flight, plus up to 32 idle pooled connections that may keep their grown buffers. That is still far too much for the ~67 MiB target, so the finding stands.
 
 ### Options
 
@@ -310,7 +360,7 @@ But that is hyper's behaviour, not the gate's.
 ### Options
 
 **A. Drop all trailer frames in both directions (recommended).**
-In `ProxyBody` (from item 3), a trailers frame ends the stream: mark it done and return `Ready(None)`. Trailers are always the last frame.
+Drop them in both body wrappers: the response wrapper (`IdleTimeoutBody`) and the `RequestBody` wrapper that item 3's fix D adds. A trailers frame ends the stream: mark it done and return `Ready(None)`. Trailers are always the last frame. (If item 5 lands before item 3, add a minimal request wrapper here, and item 3 extends it.)
 
 Does it make sense? Yes. It's the smallest rule the gate can enforce itself, and it can be tested without depending on hyper. What it gives up: gRPC-web style trailers. gRPC itself needs HTTP/2, which isn't supported anyway.
 
