@@ -1649,6 +1649,11 @@ fn cli_tcp_monitor_passphrase() {
         "monitor_addr",
         "monitor_addr = \"127.0.0.1:0\"",
     );
+    edit_config(
+        &dir.join("config.toml"),
+        "listen_addr",
+        "listen_addr = \"127.0.0.1:0\"",
+    );
     let (mut child, mon) = spawn_serve_monitor(&dir);
 
     let read_line = |r: &mut BufReader<std::net::TcpStream>| {
