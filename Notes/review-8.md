@@ -224,7 +224,7 @@ Three defects in the new Review 7 database code:
    - When an upstream replies with streaming response headers immediately and keeps the response open (with default `upstream_exchange_max: None`), `RequestBody` has no idle timeout of its own, so a stalled upload + open response still pins a connection and upstream permit indefinitely.
    - Authenticated `CONNECT` requests pass `validate_host` (when `Host` matches the authority-form URI) and reach `forward()`, failing with `502` logged as `EventKind::Proxied` instead of `405`/`501`.
 6. **`Origin` validation in `cross_site` ignores path/query (`src/util.rs:436-449`):** `origin.parse::<Uri>()` checks only `scheme_str` and `authority()`, accepting malformed `Origin` headers like `https://example.com/path` or `https://example.com?q`. Requiring `u.path_and_query().is_none()` matches RFC 6454 strictly.
-7. **Scripts (`scripts/linux-build.sh`, `scripts/tar-new.sh`, `scripts/pull-up-new.sh`):** `linux-build.sh` uses the unpinned floating image `rust:bookworm` and writes root-owned artifacts into `target/linux-amd64` on Linux hosts; `tar-new.sh:78` uses `tar -cf "$archive" -T /dev/null`, which fails on some BSD `tar` implementations; `pull-up-new.sh` hardcodes `chris@utmbox`.
+7. **Scripts (`scripts/linux-build.sh`, `scripts/tar-new.sh`, `scripts/pull-up-new.sh`):** `linux-build.sh` uses the unpinned floating image `rust:bookworm` and writes root-owned artifacts into `target/linux-amd64` on Linux hosts.
 
 ---
 
