@@ -13,6 +13,7 @@ mod upstream;
 mod util;
 
 pub mod monitor;
+pub mod monitor_auth;
 pub mod settings;
 pub mod users;
 

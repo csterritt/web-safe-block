@@ -25,6 +25,13 @@ users_db = "users.db"
 # Public-facing address (point Cloudflare Tunnel here).
 listen_addr = "127.0.0.1:8080"
 
+# Shared secret proving a request came through your CDN edge. Set it to the
+# value your Cloudflare Request Header Transform Rule puts in the
+# X-WSB-Edge-Auth header (e.g. `openssl rand -hex 32`); every request then
+# needs that header or it is refused with 403. Empty: CF-Connecting-IP is
+# trusted from loopback peers only, and any local process can forge it.
+edge_secret = ""
+
 # Protected server: http://host:port (no path), or unix:/absolute/path.sock.
 upstream = "http://127.0.0.1:3000"
 
@@ -39,7 +46,8 @@ session_ttl_secs = 15552000
 cookie_secure = true
 
 # Local monitor: a loopback address, or unix:/absolute/path.sock (created
-# with mode 0600, only this user can connect).
+# with mode 0600, only this user can connect). A TCP monitor requires a
+# monitor pass phrase; create one with `set-monitor-passphrase`.
 monitor_addr = "127.0.0.1:8081"
 
 # How many unreported events the monitor queue keeps.
@@ -56,6 +64,10 @@ max_buf_size = 16384
 # Maximum client connections served at once; extras wait in the listen
 # backlog. Each connection can retain up to max_buf_size of buffer.
 max_connections = 100
+
+# Largest read buffer (bytes) an upstream connection may grow; an upstream
+# response whose header block does not fit gets the client a 502.
+upstream_max_buf_size = 65536
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +75,7 @@ max_connections = 100
 struct RawSettings {
     users_db: PathBuf,
     listen_addr: SocketAddr,
+    edge_secret: String,
     upstream: String,
     front_page_message: String,
     session_ttl_secs: u64,
@@ -72,6 +85,7 @@ struct RawSettings {
     max_header_size: usize,
     max_buf_size: usize,
     max_connections: usize,
+    upstream_max_buf_size: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -79,15 +93,21 @@ pub struct Settings {
     /// Resolved against the config file's directory.
     pub users_db: PathBuf,
     pub listen_addr: SocketAddr,
+    /// Shared edge secret; empty means the loopback-trust rule applies.
+    pub edge_secret: String,
     pub upstream: Upstream,
     pub front_page_message: String,
     pub session_ttl_secs: u64,
     pub cookie_secure: bool,
     pub monitor_addr: MonitorAddr,
+    /// Monitor pass phrase hash file, next to the config file (fixed name;
+    /// not a config key).
+    pub monitor_passphrase_path: PathBuf,
     pub monitor_queue_len: usize,
     pub max_header_size: usize,
     pub max_buf_size: usize,
     pub max_connections: usize,
+    pub upstream_max_buf_size: usize,
 }
 
 fn hint(path: &Path) -> String {
@@ -121,6 +141,14 @@ pub fn load(path: &Path) -> Result<Settings, String> {
     if raw.users_db.as_os_str().is_empty() {
         return Err(bad("users_db must not be empty".into()));
     }
+    if !raw.edge_secret.is_empty()
+        && (raw.edge_secret.len() < 32 || !raw.edge_secret.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err(bad(
+            "edge_secret must be empty or at least 32 printable ASCII characters (no spaces)"
+                .into(),
+        ));
+    }
     if raw.monitor_queue_len == 0 {
         return Err(bad("monitor_queue_len must be at least 1".into()));
     }
@@ -142,6 +170,9 @@ pub fn load(path: &Path) -> Result<Settings, String> {
     if raw.max_connections == 0 {
         return Err(bad("max_connections must be at least 1".into()));
     }
+    if raw.upstream_max_buf_size < 8192 {
+        return Err(bad("upstream_max_buf_size must be at least 8192".into()));
+    }
     if raw.session_ttl_secs > 315_360_000 {
         return Err(bad(
             "session_ttl_secs must be at most 315360000 (10 years)".into()
@@ -151,18 +182,25 @@ pub fn load(path: &Path) -> Result<Settings, String> {
         Some(dir) if raw.users_db.is_relative() => dir.join(&raw.users_db),
         _ => raw.users_db,
     };
+    let monitor_passphrase_path = path
+        .parent()
+        .map(|dir| dir.join(crate::monitor_auth::MONITOR_PASSPHRASE_FILE))
+        .unwrap_or_else(|| PathBuf::from(crate::monitor_auth::MONITOR_PASSPHRASE_FILE));
     Ok(Settings {
         users_db,
         listen_addr: raw.listen_addr,
+        edge_secret: raw.edge_secret,
         upstream,
         front_page_message: raw.front_page_message,
         session_ttl_secs: raw.session_ttl_secs,
         cookie_secure: raw.cookie_secure,
         monitor_addr,
+        monitor_passphrase_path,
         monitor_queue_len: raw.monitor_queue_len,
         max_header_size: raw.max_header_size,
         max_buf_size: raw.max_buf_size,
         max_connections: raw.max_connections,
+        upstream_max_buf_size: raw.upstream_max_buf_size,
     })
 }
 
@@ -235,6 +273,7 @@ mod tests {
         assert_eq!(s.max_header_size, 16384);
         assert_eq!(s.max_buf_size, 16384);
         assert_eq!(s.max_connections, 100);
+        assert_eq!(s.upstream_max_buf_size, 65536);
 
         let err = write_default(&path).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
@@ -255,8 +294,32 @@ mod tests {
 
     #[test]
     fn missing_setting() {
-        let err = load_str(&replace("cookie_secure", "")).unwrap_err();
-        assert!(err.contains("cookie_secure"), "{err}");
+        for key in ["cookie_secure", "edge_secret", "upstream_max_buf_size"] {
+            let err = load_str(&replace(key, "")).unwrap_err();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn edge_secret_validation() {
+        // Too short, and a value with a space, are rejected.
+        for line in [
+            "edge_secret = \"short\"",
+            "edge_secret = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+            "edge_secret = \"a aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+        ] {
+            let err = load_str(&replace("edge_secret", line)).unwrap_err();
+            assert!(err.contains("edge_secret"), "{line}: {err}");
+        }
+        // 32 printable characters are accepted; empty stays the default.
+        let s = load_str(&replace(
+            "edge_secret",
+            "edge_secret = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+        ))
+        .unwrap();
+        assert_eq!(s.edge_secret.len(), 32);
+        let s = load_str(DEFAULT_CONFIG).unwrap();
+        assert!(s.edge_secret.is_empty());
     }
 
     #[test]
@@ -309,6 +372,11 @@ mod tests {
             ("listen_addr", "listen_addr = \"localhost\"", "listen_addr"),
             ("cookie_secure", "cookie_secure = \"yes\"", "cookie_secure"),
             ("max_buf_size", "max_buf_size = 8191", "8192"),
+            (
+                "upstream_max_buf_size",
+                "upstream_max_buf_size = 8191",
+                "upstream_max_buf_size",
+            ),
             ("max_header_size", "max_header_size = 512", "1024"),
             ("max_header_size", "max_header_size = 32768", "max_buf_size"),
             ("max_connections", "max_connections = 0", "max_connections"),

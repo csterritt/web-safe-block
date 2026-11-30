@@ -24,7 +24,8 @@ use crate::rate_limit::RATE_LIMIT_WINDOW;
 use crate::sessions::reload_sessions;
 use crate::state::{AppState, Config};
 use crate::util::{
-    LOGIN_PATH, LOGOUT_PATH, client_key, is_reserved_path, plain_response, valid_host,
+    LOGIN_PATH, LOGOUT_PATH, LogThrottle, client_key, edge_trusted, is_reserved_path,
+    plain_response, valid_host,
 };
 
 /// Login form size cap; enforced both by the body limit and by
@@ -57,6 +58,10 @@ pub fn build_router(config: Config, events: Arc<EventQueue>) -> Result<Router, S
         .route("/robots.txt", get(robots))
         .fallback(proxy_or_login)
         // Inside record_event so a rejected request is still reported.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_edge_secret,
+        ))
         .layer(middleware::from_fn(validate_host))
         .layer(middleware::from_fn_with_state(state.clone(), record_event))
         .with_state(state))
@@ -70,6 +75,30 @@ async fn validate_host(req: Request, next: Next) -> Response {
         return with_outcome(
             plain_response(StatusCode::BAD_REQUEST, "Bad Request"),
             EventKind::Other,
+            None,
+        );
+    }
+    next.run(req).await
+}
+
+/// With an edge secret configured, every request — any path, including
+/// /robots.txt and /__wsb/* — must carry exactly one matching
+/// `x-wsb-edge-auth`; anything else is refused flat rather than falling
+/// back to the peer address (which would often be a privileged loopback
+/// in `X-Forwarded-For`). Reported as `forbidden` by record_event.
+async fn require_edge_secret(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(secret) = state.config.edge_secret.as_deref()
+        && !edge_trusted(
+            req.headers(),
+            req.extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0),
+            Some(secret),
+        )
+    {
+        return with_outcome(
+            plain_response(StatusCode::FORBIDDEN, "Forbidden"),
+            EventKind::Forbidden,
             None,
         );
     }
@@ -101,20 +130,23 @@ async fn login_body_deadline(State(limit): State<Duration>, req: Request, next: 
 }
 
 /// Push one event per request, using the `Outcome` the handler attached.
+static SESSION_RELOAD_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
+
 async fn record_event(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let ip = client_key(req.headers(), peer);
+    let ip = client_key(req.headers(), peer, state.config.edge_secret.as_deref());
     let (method, m1) = truncate_at(req.method().as_str(), 32);
     // The query string is never recorded (it can carry tokens and reset
     // codes); a bare '?' marks only that a query was present.
     let raw_path = req.uri().path();
     let (path, m2) = if req.uri().query().is_some() {
-        let mut p = raw_path.to_string();
+        // Leave room for the '?' marker itself.
+        let (mut p, cut) = truncate_at(raw_path, 1023);
         p.push('?');
-        truncate_at(&p, 1024)
+        (p, cut)
     } else {
         truncate_at(raw_path, 1024)
     };
@@ -201,8 +233,10 @@ fn spawn_purger(state: AppState) {
                 .await
                 {
                     Ok(Ok(())) => {}
-                    Ok(Err(e)) => eprintln!("web-safe-block: session reload failed: {e}"),
-                    Err(e) => eprintln!("web-safe-block: session reload failed: {e}"),
+                    Ok(Err(e)) => SESSION_RELOAD_FAILED
+                        .log(&format!("web-safe-block: session reload failed: {e}")),
+                    Err(e) => SESSION_RELOAD_FAILED
+                        .log(&format!("web-safe-block: session reload failed: {e}")),
                 }
             }
             let now = Instant::now();

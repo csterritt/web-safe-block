@@ -5,12 +5,13 @@
 //! The `/__wsb/` session endpoints: login, logout page, and logout.
 
 use std::net::SocketAddr;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::extract::{ConnectInfo, Form, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::app::with_outcome;
 use crate::monitor::EventKind;
@@ -19,8 +20,8 @@ use crate::sessions::{Session, evictions, hash_token, new_token, unix_micros, va
 use crate::state::AppState;
 use crate::users::StoredSession;
 use crate::util::{
-    LOGOUT_PATH, clear_cookie_header, cross_site, html_response, login_page, message_para,
-    page_shell, plain_response, rate_limit_key, sanitize_next, session_cookie_header,
+    LOGOUT_PATH, LogThrottle, clear_cookie_header, cross_site, html_response, login_page,
+    message_para, page_shell, plain_response, rate_limit_key, sanitize_next, session_cookie_header,
     session_tokens,
 };
 
@@ -51,6 +52,10 @@ pub(crate) struct LoginForm {
     next: String,
 }
 
+static LOOKUP_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
+static SESSION_SAVE_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
+static SESSION_DELETE_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
+
 pub(crate) async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -61,7 +66,7 @@ pub(crate) async fn login(
     if cross_site(&headers, state.config.cookie_secure) {
         return forbidden();
     }
-    let key = rate_limit_key(&headers, Some(peer));
+    let key = rate_limit_key(&headers, Some(peer), state.config.edge_secret.as_deref());
     if !reserve_attempt(
         &mut state.failures.lock().unwrap(),
         state.config.limits.max_failure_keys,
@@ -80,11 +85,48 @@ pub(crate) async fn login(
             None,
         );
     }
+    // The global budget caps total failures across all clients, so forged
+    // CF-Connecting-IP values cannot multiply the daily guess count. A
+    // refusal refunds the per-IP reservation and answers the same 429 page.
+    let global_t = match state.global_failures.lock().unwrap().reserve(
+        std::time::Instant::now(),
+        state.config.limits.max_global_failures,
+        state.config.limits.global_failure_window,
+    ) {
+        crate::rate_limit::GlobalReserve::Reserved(t) => t,
+        crate::rate_limit::GlobalReserve::Recovered(t) => {
+            eprintln!("web-safe-block: global login failure budget recovered");
+            t
+        }
+        refused => {
+            if matches!(refused, crate::rate_limit::GlobalReserve::NewlyExhausted) {
+                eprintln!(
+                    "web-safe-block: warning: global login failure budget exhausted ({} failures in {}s); new logins are refused until it recovers",
+                    state.config.limits.max_global_failures,
+                    state.config.limits.global_failure_window.as_secs()
+                );
+            }
+            refund_attempt(&mut state.failures.lock().unwrap(), &key);
+            return with_outcome(
+                html_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    login_page(
+                        &state.config.front_page_message,
+                        Some("Too many attempts, try again later."),
+                        &next,
+                    ),
+                ),
+                EventKind::LoginThrottled,
+                None,
+            );
+        }
+    };
     // Bound how many logins queue for the Argon2 slot; extras get a 503.
     let waiter = match state.login_waiters.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             refund_attempt(&mut state.failures.lock().unwrap(), &key);
+            state.global_failures.lock().unwrap().refund(global_t);
             return with_outcome(
                 html_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -103,9 +145,9 @@ pub(crate) async fn login(
     // blocking pool so Tokio workers stay free. The owned guards move into
     // the closure: dropping this future must not release them early.
     let looked_up = {
-        let hash = state.hash_slot.clone().lock_owned().await;
+        let hash = state.config.hash_slot.clone().lock_owned().await;
         let users = state.config.users.clone();
-        let (user_name, phrase) = (form.user.clone(), form.phrase.clone());
+        let (user_name, phrase) = (form.user, Zeroizing::new(form.phrase));
         tokio::task::spawn_blocking(move || {
             let _held = (hash, waiter);
             users.lookup(&user_name, &phrase)
@@ -114,13 +156,15 @@ pub(crate) async fn login(
     };
     match looked_up {
         Err(e) => {
-            eprintln!("web-safe-block: user lookup failed: {e}");
+            LOOKUP_FAILED.log(&format!("web-safe-block: user lookup failed: {e}"));
             refund_attempt(&mut state.failures.lock().unwrap(), &key);
+            state.global_failures.lock().unwrap().refund(global_t);
             login_error(&state.config.front_page_message, &next)
         }
         Ok(Err(e)) => {
-            eprintln!("web-safe-block: user lookup failed: {e}");
+            LOOKUP_FAILED.log(&format!("web-safe-block: user lookup failed: {e}"));
             refund_attempt(&mut state.failures.lock().unwrap(), &key);
+            state.global_failures.lock().unwrap().refund(global_t);
             login_error(&state.config.front_page_message, &next)
         }
         Ok(Ok(None)) => {
@@ -181,17 +225,21 @@ pub(crate) async fn login(
             .await;
             if !matches!(saved, Ok(Ok(()))) {
                 match &saved {
-                    Ok(Err(e)) => eprintln!("web-safe-block: session save failed: {e}"),
-                    Err(e) => eprintln!("web-safe-block: session save failed: {e}"),
+                    Ok(Err(e)) => SESSION_SAVE_FAILED
+                        .log(&format!("web-safe-block: session save failed: {e}")),
+                    Err(e) => SESSION_SAVE_FAILED
+                        .log(&format!("web-safe-block: session save failed: {e}")),
                     _ => {}
                 }
                 refund_attempt(&mut state.failures.lock().unwrap(), &key);
+                state.global_failures.lock().unwrap().refund(global_t);
                 return login_error(&state.config.front_page_message, &next);
             }
             println!("web-safe-block: user '{}' logged in", user.name);
             // A success undoes only its own reserved attempt; earlier
             // failures against other names keep counting.
             refund_attempt(&mut state.failures.lock().unwrap(), &key);
+            state.global_failures.lock().unwrap().refund(global_t);
             let mut resp = (StatusCode::SEE_OTHER, ()).into_response();
             let h = resp.headers_mut();
             h.insert(
@@ -305,8 +353,10 @@ pub(crate) async fn logout(State(state): State<AppState>, headers: HeaderMap) ->
         Ok((true, user, Ok(()))) => done(user),
         result => {
             match &result {
-                Ok((_, _, Err(e))) => eprintln!("web-safe-block: session delete failed: {e}"),
-                Err(e) => eprintln!("web-safe-block: session delete failed: {e}"),
+                Ok((_, _, Err(e))) => SESSION_DELETE_FAILED
+                    .log(&format!("web-safe-block: session delete failed: {e}")),
+                Err(e) => SESSION_DELETE_FAILED
+                    .log(&format!("web-safe-block: session delete failed: {e}")),
                 _ => {}
             }
             let user = result.ok().and_then(|(_, u, _)| u);
@@ -358,6 +408,8 @@ mod tests {
             cookie_secure: false,
             fail_delay: Duration::ZERO,
             limits: Limits::default(),
+            hash_slot: Arc::new(tokio::sync::Mutex::new(())),
+            edge_secret: None,
         };
         AppState::new(config, Arc::new(EventQueue::new(10)))
     }
@@ -412,7 +464,7 @@ mod tests {
                 }),
             ));
             // Poll tightly until the Argon2 hash is actually in progress.
-            while state.hash_slot.try_lock().is_ok() {
+            while state.config.hash_slot.try_lock().is_ok() {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "login never held the hash slot"
@@ -424,7 +476,7 @@ mod tests {
                 continue; // login finished before the abort landed; retry
             };
             assert!(e.is_cancelled());
-            if state.hash_slot.try_lock().is_ok() {
+            if state.config.hash_slot.try_lock().is_ok() {
                 // Either the slot was released early (the bug this tests
                 // for) or the hash finished in the abort window; retry.
                 continue;
@@ -432,7 +484,7 @@ mod tests {
             // Held after the abort: the guard outlives the cancelled
             // future. It must be released once the blocking hash exits.
             for _ in 0..1000 {
-                if state.hash_slot.try_lock().is_ok() {
+                if state.config.hash_slot.try_lock().is_ok() {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

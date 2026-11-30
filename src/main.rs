@@ -6,23 +6,25 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use web_safe_block::monitor::{self, EventQueue};
+use web_safe_block::monitor::{self, EventQueue, MonitorAddr};
+use web_safe_block::monitor_auth::MonitorAuth;
 use web_safe_block::settings::{self, CONFIG_FILE, Settings};
 use web_safe_block::users::{self, UserStore};
 
 const USAGE: &str = "usage: web-safe-block [-c path-to-config] <command> [name]
 
 commands:
-  write-config      write a config file with default values (refuses to overwrite)
-  add-user          read 'user-name pass phrase words...' lines from stdin into the users database
-  remove-user NAME  remove NAME from the users database
-  list-users        show user_name and is_admin for every user
-  serve             run the proxy and the local monitor port
+  write-config            write a config file with default values (refuses to overwrite)
+  add-user                read 'user-name pass phrase words...' lines from stdin into the users database
+  remove-user NAME        remove NAME from the users database
+  list-users              show user_name and is_admin for every user
+  set-monitor-passphrase  read one pass phrase line from stdin and store its hash for the monitor
+  serve                   run the proxy and the local monitor port
 
 The config file defaults to ./config.toml.";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -36,7 +38,8 @@ fn main() -> ExitCode {
         ("add-user", None) => with_settings(&config_path, add_user),
         ("remove-user", Some(name)) => with_settings(&config_path, |s| remove_user(s, name)),
         ("list-users", None) => with_settings(&config_path, list_users),
-        ("serve", None) => with_settings(&config_path, serve),
+        ("set-monitor-passphrase", None) => with_settings(&config_path, set_monitor_passphrase),
+        ("serve", None) => with_settings(&config_path, |s| serve(s, &config_path)),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -44,8 +47,12 @@ fn main() -> ExitCode {
     }
 }
 
-/// Accepts a command, at most one positional argument, and `-c path` anywhere.
-fn parse_args(args: impl Iterator<Item = String>) -> Option<(PathBuf, String, Option<String>)> {
+/// Accepts a command, at most one positional argument, and `-c path`
+/// anywhere. Positional arguments (the command and NAME) must be valid
+/// UTF-8; a non-UTF-8 `-c` path is fine.
+fn parse_args(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<(PathBuf, String, Option<String>)> {
     let (mut config, mut positional) = (None, Vec::new());
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -54,7 +61,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Option<(PathBuf, String, Op
                 return None;
             }
         } else {
-            positional.push(arg);
+            positional.push(arg.into_string().ok()?);
         }
     }
     if positional.len() > 2 {
@@ -142,7 +149,63 @@ fn list_users(settings: Settings) -> ExitCode {
     }
 }
 
-fn serve(settings: Settings) -> ExitCode {
+/// Read the first line of stdin (at most 1024 bytes, newline excluded).
+fn read_stdin_line() -> Result<zeroize::Zeroizing<String>, String> {
+    use std::io::Read;
+    let mut stdin = std::io::stdin().lock();
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stdin.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) if buf.len() >= 1024 => {
+                return Err("pass phrase line longer than 1024 bytes".into());
+            }
+            Ok(_) => buf.push(byte[0]),
+            Err(e) => return Err(format!("cannot read stdin: {e}")),
+        }
+    }
+    let buf = zeroize::Zeroizing::new(buf);
+    let line =
+        std::str::from_utf8(&buf).map_err(|_| "pass phrase line is not UTF-8".to_string())?;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() {
+        return Err("empty pass phrase".into());
+    }
+    Ok(zeroize::Zeroizing::new(line.to_string()))
+}
+
+fn set_monitor_passphrase(settings: Settings) -> ExitCode {
+    let phrase = match read_stdin_line() {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    match web_safe_block::monitor_auth::write_passphrase_file(
+        &settings.monitor_passphrase_path,
+        &phrase,
+    ) {
+        Ok(()) => {
+            eprintln!(
+                "web-safe-block: wrote monitor pass phrase hash to {}; restart serve to use it",
+                settings.monitor_passphrase_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// ` -c <path>` for usage hints, or empty for the default config path.
+fn c_flag(path: &Path) -> String {
+    if path == Path::new(CONFIG_FILE) {
+        String::new()
+    } else {
+        format!(" -c {}", path.display())
+    }
+}
+
+fn serve(settings: Settings, config_path: &Path) -> ExitCode {
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => return fail(format!("cannot start runtime: {e}")),
@@ -152,9 +215,19 @@ fn serve(settings: Settings) -> ExitCode {
         settings.monitor_addr.clone(),
         settings.monitor_queue_len,
     );
-    if !settings.listen_addr.ip().is_loopback() {
+    if settings.edge_secret.is_empty() {
         eprintln!(
-            "web-safe-block: warning: listen_addr {} is not a loopback address; CF-Connecting-IP is only trusted from loopback peers, so clients reaching it directly are rate-limited by their own address",
+            "web-safe-block: warning: edge_secret is empty, so CF-Connecting-IP is trusted from any loopback peer: any local process (including the protected app) can choose the client IP used for the login rate limit, the monitor and X-Forwarded-For"
+        );
+        if !settings.listen_addr.ip().is_loopback() {
+            eprintln!(
+                "web-safe-block: warning: listen_addr {} is not a loopback address; CF-Connecting-IP is only trusted from loopback peers, so clients reaching it directly are rate-limited by their own address",
+                settings.listen_addr
+            );
+        }
+    } else if !settings.listen_addr.ip().is_loopback() {
+        eprintln!(
+            "web-safe-block: warning: listen_addr {} is not a loopback address; requests without the edge header are refused, but the port is still reachable directly",
             settings.listen_addr
         );
     }
@@ -164,6 +237,26 @@ fn serve(settings: Settings) -> ExitCode {
     let config = match UserStore::open(&settings.users_db) {
         Ok(users) => web_safe_block::Config::new(&settings, users),
         Err(e) => return fail(e),
+    };
+    // A TCP monitor needs a pass phrase; a unix socket enforces it only
+    // when the file exists. A malformed file always fails fast.
+    let auth = match MonitorAuth::load(&settings.monitor_passphrase_path, config.hash_slot.clone())
+    {
+        Ok(a) => a,
+        Err(e) => return fail(e),
+    };
+    if matches!(monitor_addr, MonitorAddr::Tcp(_)) && auth.is_none() {
+        return fail(format!(
+            "monitor_addr {monitor_addr} is a TCP port, which needs a monitor pass phrase; \
+             create one with: web-safe-block{} set-monitor-passphrase < phrase.txt \
+             (or use monitor_addr = \"unix:/absolute/path.sock\")",
+            c_flag(config_path)
+        ));
+    }
+    let auth_mode = if auth.is_some() {
+        "pass phrase required"
+    } else {
+        "socket permissions only"
     };
     rt.block_on(async move {
         let limits = config.limits;
@@ -181,13 +274,13 @@ fn serve(settings: Settings) -> ExitCode {
             Err(e) => return fail(format!("failed to bind monitor {monitor_addr}: {e}")),
         };
         let bound_monitor = monitor_listener.local_addr();
-        monitor::spawn_monitor(monitor_listener, events);
+        if let Err(e) = monitor::spawn_monitor(monitor_listener, events, auth.map(Arc::new)) {
+            return fail(format!("cannot start monitor: {e}"));
+        }
         // Report the addresses actually bound: port 0 resolves to a real port
         // and a unix monitor reports its published path.
         let bound = listener.local_addr().map(|a| a.to_string());
-        println!(
-            "web-safe-block: monitor on {bound_monitor} (queue {queue_len} events)"
-        );
+        println!("web-safe-block: monitor on {bound_monitor} (queue {queue_len} events, {auth_mode})");
         println!(
             "web-safe-block: listening on {}, upstream {}, users {}, session TTL {}s, cookie_secure={}",
             bound.as_deref().unwrap_or("?"),
@@ -230,7 +323,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Option<(PathBuf, String, Option<String>)> {
-        parse_args(args.iter().map(|s| s.to_string()))
+        parse_args(args.iter().map(std::ffi::OsString::from))
     }
 
     #[test]
@@ -261,5 +354,21 @@ mod tests {
         assert_eq!(parse(&["-c", "x.toml"]), None);
         assert_eq!(parse(&["-c", "a", "-c", "b", "serve"]), None);
         assert_eq!(parse(&["a", "b", "c"]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_args_non_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![0x66, 0x80]);
+        // A non-UTF-8 command or NAME fails parsing (usage, exit 2).
+        assert!(parse_args([bad.clone()].into_iter()).is_none());
+        assert!(parse_args(["serve".into(), bad.clone()].into_iter()).is_none());
+        // But a non-UTF-8 -c path is fine.
+        let want = PathBuf::from(std::ffi::OsString::from_vec(vec![0x66, 0x80]));
+        assert_eq!(
+            parse_args(["-c".into(), bad, "serve".into()].into_iter()),
+            Some((want, "serve".to_string(), None))
+        );
     }
 }

@@ -15,7 +15,6 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::Response;
 use http_body::Frame;
-use hyper::body::Incoming;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::app::with_outcome;
@@ -23,10 +22,14 @@ use crate::monitor::EventKind;
 use crate::sessions::valid_session;
 use crate::state::AppState;
 use crate::util::{
-    client_key, html_response, is_reserved_path, login_page, plain_response, rewrite_cache_control,
-    sanitize_next, sets_session_cookie, strip_forwarding_headers, strip_hop_by_hop,
-    strip_session_cookie,
+    LogThrottle, client_key, html_response, is_reserved_path, login_page, plain_response,
+    rewrite_cache_control, sanitize_next, sets_session_cookie, strip_forwarding_headers,
+    strip_hop_by_hop, strip_session_cookie,
 };
+
+/// Burst-flood control for the upstream-failure log (transient upstream
+/// errors can otherwise spam stderr once per request).
+static UPSTREAM_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 
 pub(crate) async fn proxy_or_login(
     State(state): State<AppState>,
@@ -96,7 +99,7 @@ async fn forward(state: &AppState, peer: SocketAddr, mut req: Request) -> Respon
     // `Connection` header must not be able to remove them first, and
     // `client_key` still needs the incoming CF-Connecting-IP.
     let headers = req.headers_mut();
-    let key = client_key(headers, Some(peer));
+    let key = client_key(headers, Some(peer), state.config.edge_secret.as_deref());
     let host = headers.get(header::HOST).cloned();
     strip_session_cookie(headers);
     strip_hop_by_hop(headers);
@@ -126,14 +129,27 @@ async fn forward(state: &AppState, peer: SocketAddr, mut req: Request) -> Respon
         }
     };
 
-    let pending = tokio::time::timeout(
-        state.config.limits.upstream_response_timeout,
-        state.client.request(req),
-    );
+    // End the upload when the response is over: after an early upstream
+    // reply hyper would otherwise keep streaming the rest of the request
+    // body upstream indefinitely, on a connection no permit counts.
+    // Dropping `stop_tx` (when the response body ends or errors) makes
+    // RequestBody return an error and hyper aborts the upload.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let req = req.map(|b| Body::new(RequestBody::new(b, stop_rx)));
+    // Optional whole-exchange deadline, covering the header wait and the
+    // response body.
+    let exchange_max = state.config.limits.upstream_exchange_max;
+    let deadline = exchange_max.map(|d| Box::pin(tokio::time::sleep(d)));
+    let response_timeout = exchange_max
+        .map_or(state.config.limits.upstream_response_timeout, |d| {
+            d.min(state.config.limits.upstream_response_timeout)
+        });
+
+    let pending = tokio::time::timeout(response_timeout, state.client.request(req));
     let upstream_resp = match pending.await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            eprintln!("web-safe-block: upstream request failed: {e}");
+            UPSTREAM_FAILED.log(&format!("web-safe-block: upstream request failed: {e}"));
             return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
         }
         Err(_) => {
@@ -161,35 +177,42 @@ async fn forward(state: &AppState, peer: SocketAddr, mut req: Request) -> Respon
             body,
             permit,
             state.config.limits.upstream_body_idle_timeout,
+            stop_tx,
+            deadline,
         )),
     )
 }
 
-/// An upstream response body that ends with a timeout error if no frame
-/// arrives within `idle`. Holds the concurrency permit until dropped.
-struct IdleTimeoutBody {
-    inner: Incoming,
-    _permit: OwnedSemaphorePermit,
-    idle: Duration,
-    sleep: Pin<Box<tokio::time::Sleep>>,
-    /// Set once the stream ended (frame None) or timed out: after that the
-    /// body reports end-of-stream forever.
+/// A request body that ends (with an error, so hyper aborts the rest of
+/// the upload and closes that upstream connection) as soon as the
+/// upstream's response is over — signalled by dropping the paired Sender
+/// held by the response body.
+struct RequestBody<B> {
+    inner: B,
+    stop: tokio::sync::oneshot::Receiver<()>,
+    /// Set once the stream ended or the stop signal arrived; the body then
+    /// reports end-of-stream forever.
     done: bool,
 }
 
-impl IdleTimeoutBody {
-    fn new(inner: Incoming, permit: OwnedSemaphorePermit, idle: Duration) -> Self {
-        IdleTimeoutBody {
+impl<B> RequestBody<B> {
+    fn new(inner: B, stop: tokio::sync::oneshot::Receiver<()>) -> Self {
+        RequestBody {
             inner,
-            _permit: permit,
-            idle,
-            sleep: Box::pin(tokio::time::sleep(idle)),
+            stop,
             done: false,
         }
     }
 }
 
-impl http_body::Body for IdleTimeoutBody {
+/// The boxed error type the generic body wrappers erase inner errors into.
+type BoxErr = Box<dyn std::error::Error + Send + Sync>;
+
+impl<B> http_body::Body for RequestBody<B>
+where
+    B: http_body::Body<Data = hyper::body::Bytes> + Unpin,
+    B::Error: Into<BoxErr>,
+{
     type Data = hyper::body::Bytes;
     type Error = io::Error;
 
@@ -200,9 +223,107 @@ impl http_body::Body for IdleTimeoutBody {
         if self.done {
             return Poll::Ready(None);
         }
+        if Pin::new(&mut self.stop).poll(cx).is_ready() {
+            // The response finished (or errored — either way the sender is
+            // gone): the upload is over, so error to abort it.
+            self.done = true;
+            return Poll::Ready(Some(Err(io::Error::other("upstream response finished"))));
+        }
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(None) => {
+                self.done = true;
+                Poll::Ready(None)
+            }
+            // Trailers are not supported and are dropped in both
+            // directions; a trailers frame is always last.
+            Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => {
+                self.done = true;
+                Poll::Ready(None)
+            }
+            Poll::Ready(frame) => Poll::Ready(frame.map(|r| r.map_err(io::Error::other))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done || self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// An upstream response body that ends with a timeout error if no frame
+/// arrives within `idle` (or when `deadline` fires, whichever comes
+/// first). Holds the concurrency permit until dropped, and dropping it
+/// releases `stop` — which aborts any still-running upload.
+/// Trailers are not supported and are dropped in both directions; a
+/// trailers frame is always last.
+struct IdleTimeoutBody<B> {
+    inner: B,
+    _permit: OwnedSemaphorePermit,
+    _stop: tokio::sync::oneshot::Sender<()>,
+    idle: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    /// Optional whole-exchange deadline, started when `forward` began.
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Set once the stream ended (frame None), timed out, or hit the
+    /// deadline: after that the body reports end-of-stream forever.
+    done: bool,
+}
+
+impl<B> IdleTimeoutBody<B> {
+    fn new(
+        inner: B,
+        permit: OwnedSemaphorePermit,
+        idle: Duration,
+        stop: tokio::sync::oneshot::Sender<()>,
+        deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    ) -> Self {
+        IdleTimeoutBody {
+            inner,
+            _permit: permit,
+            _stop: stop,
+            idle,
+            sleep: Box::pin(tokio::time::sleep(idle)),
+            deadline,
+            done: false,
+        }
+    }
+}
+
+impl<B> http_body::Body for IdleTimeoutBody<B>
+where
+    B: http_body::Body<Data = hyper::body::Bytes> + Unpin,
+    B::Error: Into<BoxErr>,
+{
+    type Data = hyper::body::Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        if let Some(d) = self.deadline.as_mut()
+            && d.as_mut().poll(cx).is_ready()
+        {
+            self.done = true;
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "upstream exchange exceeded upstream_exchange_max",
+            ))));
+        }
         match Pin::new(&mut self.inner).poll_frame(cx) {
             // A completed stream ends for good; the timer is left alone.
             Poll::Ready(None) => {
+                self.done = true;
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => {
                 self.done = true;
                 Poll::Ready(None)
             }
@@ -230,5 +351,149 @@ impl http_body::Body for IdleTimeoutBody {
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body::Body as _;
+    use http_body_util::BodyExt;
+    use hyper::body::Bytes;
+    use std::collections::VecDeque;
+
+    /// A scripted body: yields `frames` in order, then either ends or
+    /// pends forever.
+    struct FakeBody {
+        frames: VecDeque<Result<Frame<Bytes>, io::Error>>,
+        pending_after: bool,
+    }
+
+    impl FakeBody {
+        fn of(frames: Vec<Result<Frame<Bytes>, io::Error>>, pending_after: bool) -> Self {
+            FakeBody {
+                frames: frames.into(),
+                pending_after,
+            }
+        }
+    }
+
+    impl http_body::Body for FakeBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+            match self.frames.pop_front() {
+                Some(f) => Poll::Ready(Some(f)),
+                None if self.pending_after => Poll::Pending,
+                None => Poll::Ready(None),
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.frames.is_empty() && !self.pending_after
+        }
+    }
+
+    fn data_frame(s: &'static str) -> Result<Frame<Bytes>, io::Error> {
+        Ok(Frame::data(Bytes::from_static(s.as_bytes())))
+    }
+
+    fn trailers_frame() -> Result<Frame<Bytes>, io::Error> {
+        let mut t = axum::http::HeaderMap::new();
+        t.insert("x-evil", HeaderValue::from_static("1"));
+        Ok(Frame::trailers(t))
+    }
+
+    fn permit() -> OwnedSemaphorePermit {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(8))
+            .try_acquire_owned()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn idle_body_ends_at_trailers() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let fake = FakeBody::of(
+            vec![data_frame("abc"), trailers_frame(), data_frame("zzz")],
+            false,
+        );
+        let mut b = IdleTimeoutBody::new(fake, permit(), Duration::from_secs(60), tx, None);
+        let f = b.frame().await.unwrap().unwrap();
+        assert_eq!(f.into_data().unwrap().as_ref(), b"abc");
+        // The trailers frame ends the stream and is never surfaced —
+        // the following data frame is unreachable.
+        assert!(b.frame().await.is_none());
+        assert!(b.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn request_body_ends_at_trailers() {
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let fake = FakeBody::of(vec![data_frame("abc"), trailers_frame()], false);
+        let mut b = RequestBody::new(fake, rx);
+        let f = b.frame().await.unwrap().unwrap();
+        assert_eq!(f.into_data().unwrap().as_ref(), b"abc");
+        assert!(b.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn request_body_aborts_when_response_ends() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Inner body that never produces a frame.
+        let mut b = RequestBody::new(FakeBody::of(vec![], true), rx);
+        // One poll registers the stop receiver's waker.
+        std::future::poll_fn(|cx| match Pin::new(&mut b).poll_frame(cx) {
+            Poll::Pending => Poll::Ready(()),
+            other => panic!("expected Pending, got {other:?}"),
+        })
+        .await;
+        drop(tx);
+        let f = tokio::time::timeout(Duration::from_secs(1), b.frame())
+            .await
+            .expect("frame() never woke");
+        match f {
+            Some(Err(e)) => assert_eq!(e.to_string(), "upstream response finished"),
+            other => panic!("expected error frame, got {other:?}"),
+        }
+        // And it stays ended.
+        assert!(b.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn request_body_finished_stays_finished() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut b = RequestBody::new(FakeBody::of(vec![data_frame("x")], false), rx);
+        assert!(b.frame().await.is_some());
+        assert!(b.frame().await.is_none());
+        drop(tx);
+        // Already-ended body reports end-of-stream, not an error.
+        assert!(b.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_body_deadline_errors() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let fake = FakeBody::of(vec![], true);
+        let deadline = Box::pin(tokio::time::sleep(Duration::from_millis(50)));
+        let mut b =
+            IdleTimeoutBody::new(fake, permit(), Duration::from_secs(60), tx, Some(deadline));
+        let f = tokio::time::timeout(Duration::from_secs(2), b.frame())
+            .await
+            .expect("deadline never fired");
+        match f {
+            Some(Err(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(
+                    e.to_string(),
+                    "upstream exchange exceeded upstream_exchange_max"
+                );
+            }
+            other => panic!("expected deadline error, got {other:?}"),
+        }
+        assert!(b.frame().await.is_none());
     }
 }

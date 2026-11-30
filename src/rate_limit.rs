@@ -4,7 +4,7 @@
 
 //! Bounded per-client login failure tracking for the login endpoint.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 pub(crate) const RATE_LIMIT_MAX_FAILURES: usize = 10;
@@ -55,6 +55,68 @@ pub(crate) fn refund_attempt(failures: &mut HashMap<String, Vec<Instant>>, key: 
         v.pop();
         if v.is_empty() {
             failures.remove(key);
+        }
+    }
+}
+
+/// How a global-budget reservation ended, including which side of the
+/// exhausted/recovered boundary it crossed, so the caller can log the
+/// transition once.
+pub(crate) enum GlobalReserve {
+    /// Reserved; the budget was and stays under the cap.
+    Reserved(Instant),
+    /// Refused; the budget was already exhausted.
+    Refused,
+    /// Refused; this call is the one that pushed it over the cap.
+    NewlyExhausted,
+    /// Reserved; the first success after an exhausted stretch.
+    Recovered(Instant),
+}
+
+/// A single failure budget shared by every client: `max` failures inside
+/// `window` across all keys, so forging client IPs cannot multiply the
+/// total number of guesses per day. Reservations that turn out not to be
+/// failures (busy, db error, success) are refunded by their exact instant.
+#[derive(Default)]
+pub(crate) struct GlobalBudget {
+    entries: VecDeque<Instant>,
+    /// Latched while reserves keep being refused so transitions log once.
+    exhausted: bool,
+}
+
+impl GlobalBudget {
+    /// Prune entries older than `window`, then reserve a slot for `now` or
+    /// refuse when `max` are already held.
+    pub(crate) fn reserve(&mut self, now: Instant, max: usize, window: Duration) -> GlobalReserve {
+        while self
+            .entries
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= window)
+        {
+            self.entries.pop_front();
+        }
+        if self.entries.len() >= max {
+            return if self.exhausted {
+                GlobalReserve::Refused
+            } else {
+                self.exhausted = true;
+                GlobalReserve::NewlyExhausted
+            };
+        }
+        self.entries.push_back(now);
+        if self.exhausted {
+            self.exhausted = false;
+            GlobalReserve::Recovered(now)
+        } else {
+            GlobalReserve::Reserved(now)
+        }
+    }
+
+    /// Remove the exact reservation `t` (searching from the back — unlike
+    /// `refund_attempt`, this is not "the newest entry").
+    pub(crate) fn refund(&mut self, t: Instant) {
+        if let Some(i) = self.entries.iter().rposition(|e| *e == t) {
+            self.entries.remove(i);
         }
     }
 }
@@ -110,5 +172,58 @@ mod tests {
             "oldest 1-failure key evicted"
         );
         assert!(failures.contains_key("one-b"));
+    }
+
+    #[test]
+    fn global_budget() {
+        let w = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let mut g = GlobalBudget::default();
+        // Up to max reserves.
+        let mut ts = Vec::new();
+        for i in 0..3 {
+            match g.reserve(t0 + Duration::from_secs(i), 3, w) {
+                GlobalReserve::Reserved(t) => ts.push(t),
+                _ => panic!("reserve {i} refused"),
+            }
+        }
+        // The next reserve is refused; the exhaustion transition is
+        // reported once, further refusals are plain.
+        assert!(matches!(
+            g.reserve(t0 + Duration::from_secs(3), 3, w),
+            GlobalReserve::NewlyExhausted
+        ));
+        assert!(matches!(
+            g.reserve(t0 + Duration::from_secs(4), 3, w),
+            GlobalReserve::Refused
+        ));
+        // Refunding the middle entry (not the newest) frees a slot, and the
+        // recovery transition is reported once.
+        g.refund(ts[1]);
+        assert!(matches!(
+            g.reserve(t0 + Duration::from_secs(5), 3, w),
+            GlobalReserve::Recovered(_)
+        ));
+        // And hitting the cap again reports a fresh exhaustion.
+        assert!(matches!(
+            g.reserve(t0 + Duration::from_secs(6), 3, w),
+            GlobalReserve::NewlyExhausted
+        ));
+        // Entries older than the window stop counting.
+        let mut g = GlobalBudget::default();
+        g.reserve(t0, 1, w);
+        assert!(matches!(
+            g.reserve(t0 + w, 1, w),
+            GlobalReserve::Reserved(_)
+        ));
+        // refund removes the entry equal to t — searching from the back,
+        // so an equal earlier instant stays.
+        let mut g = GlobalBudget::default();
+        g.reserve(t0, 3, w);
+        g.reserve(t0, 3, w);
+        g.refund(t0);
+        assert_eq!(g.entries.len(), 1);
+        g.refund(t0 + Duration::from_secs(1)); // no such entry: no-op
+        assert_eq!(g.entries.len(), 1);
     }
 }

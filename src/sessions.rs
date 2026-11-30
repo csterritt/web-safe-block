@@ -13,7 +13,7 @@ use rand::Rng;
 use sha2::{Digest, Sha256};
 
 use crate::state::{AppState, Limits};
-use crate::util::{session_tokens, to_hex};
+use crate::util::{LogThrottle, session_tokens, to_hex};
 
 pub(crate) struct Session {
     pub expires: SystemTime,
@@ -145,11 +145,15 @@ pub(crate) fn insert_session(
 /// `remove-user`) as well as expiries. Returns the largest `created` stamp
 /// loaded, so the caller can keep issuing increasing stamps. Callers hold
 /// `session_writes`; the map lock is only taken for the final swap.
+static EXPIRED_DELETE_FAILED: LogThrottle = LogThrottle::new(std::time::Duration::from_secs(10));
+
 pub(crate) fn reload_sessions(state: &AppState) -> rusqlite::Result<i64> {
     let now = SystemTime::now();
     // A failed delete (locked/read-only db) must not prevent the reload.
     if let Err(e) = state.config.users.delete_expired_sessions(now) {
-        eprintln!("web-safe-block: expired-session delete failed: {e}");
+        EXPIRED_DELETE_FAILED.log(&format!(
+            "web-safe-block: expired-session delete failed: {e}"
+        ));
     }
     let stored = state.config.users.load_sessions(now)?;
     let mut max_created = 0i64;
@@ -290,6 +294,8 @@ mod tests {
             cookie_secure: false,
             fail_delay: Duration::ZERO,
             limits: Limits::default(),
+            hash_slot: Arc::new(tokio::sync::Mutex::new(())),
+            edge_secret: None,
         };
         AppState::new(config, Arc::new(EventQueue::new(10)))
     }

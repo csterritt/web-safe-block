@@ -105,11 +105,28 @@ async fn spawn_upstream(hits: Arc<AtomicUsize>) -> String {
             "raw",
         )
     }
+    // Collect every request-body frame and report whether a trailers
+    // frame arrived and how many data bytes did.
+    async fn collect_frames(req: Request) -> String {
+        use http_body_util::BodyExt;
+        let mut body = req.into_body();
+        let mut trailers = false;
+        let mut data = 0usize;
+        while let Some(f) = body.frame().await {
+            match f {
+                Ok(f) if f.is_trailers() => trailers = true,
+                Ok(f) => data += f.into_data().map(|d| d.len()).unwrap_or(0),
+                Err(_) => break,
+            }
+        }
+        format!("trailers:{trailers} data:{data}")
+    }
     let app = Router::new()
         .route("/cached", axum::routing::get(cached))
         .route("/headers", axum::routing::get(echo_headers))
         .route("/dump", axum::routing::get(dump_headers))
         .route("/rawcookie", axum::routing::get(raw_cookie))
+        .route("/trailers", axum::routing::post(collect_frames))
         .fallback(any(handler))
         .with_state(hits);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -166,8 +183,15 @@ async fn spawn_proxy_on_db(
     limits: Limits,
     db: &std::path::Path,
 ) -> (SocketAddr, SocketAddr) {
-    let (addr, monitor_addr, _serve) =
-        spawn_proxy_serve(upstream, queue_len, limits, db, std::future::pending()).await;
+    let (addr, monitor_addr, _serve) = spawn_proxy_serve(
+        upstream,
+        queue_len,
+        limits,
+        db,
+        None,
+        std::future::pending(),
+    )
+    .await;
     (addr, monitor_addr)
 }
 
@@ -178,6 +202,7 @@ async fn spawn_proxy_serve(
     queue_len: usize,
     limits: Limits,
     db: &std::path::Path,
+    edge_secret: Option<String>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> (SocketAddr, SocketAddr, tokio::task::JoinHandle<()>) {
     let events = Arc::new(EventQueue::new(queue_len));
@@ -186,7 +211,9 @@ async fn spawn_proxy_serve(
     monitor::spawn_monitor(
         monitor::MonitorListener::Tcp(monitor_listener),
         events.clone(),
-    );
+        None,
+    )
+    .unwrap();
     let config = Config {
         users: Arc::new(UserStore::open(db).unwrap()),
         upstream: upstream.parse().unwrap(),
@@ -195,6 +222,8 @@ async fn spawn_proxy_serve(
         cookie_secure: false,
         fail_delay: Duration::ZERO,
         limits,
+        hash_slot: Arc::new(tokio::sync::Mutex::new(())),
+        edge_secret,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -217,6 +246,55 @@ async fn spawn_proxy_full(
     let db = user_db();
     let (addr, monitor_addr) = spawn_proxy_on_db(upstream, queue_len, limits, &db).await;
     (addr, monitor_addr, db)
+}
+
+/// A raw-TCP keep-alive upstream that replies per path: `/big` and `/mid`
+/// carry one oversized header block, anything else a plain 200.
+async fn spawn_raw_upstream() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 8192];
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i;
+                        }
+                        match s.read(&mut chunk).await.unwrap() {
+                            0 => return,
+                            n => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    buf.drain(..head_end + 4);
+                    let path = head.split_whitespace().nth(1).unwrap_or("/");
+                    let resp = match path {
+                        "/big" => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Big: {}\r\n\r\nok",
+                            // Reads can overshoot the cap by spare Vec
+                            // capacity (~2x buffered), so this is ~16x the
+                            // limit, not merely over it.
+                            "x".repeat(1024 * 1024)
+                        ),
+                        "/mid" => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Mid: {}\r\n\r\nok",
+                            "y".repeat(32 * 1024)
+                        ),
+                        _ => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string(),
+                    };
+                    if s.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
 }
 
 struct MonitorClient {
@@ -651,6 +729,10 @@ async fn end_to_end() {
     assert_eq!(resp.status(), 401);
 }
 
+// With `edge_secret = ""` (as everywhere in these tests), the loopback
+// peer is trusted and CF-Connecting-IP keys the rate limit — that is the
+// empty-secret contract; edge_secret_gates_and_trusts_cf_ip covers the
+// shared-secret mode.
 #[tokio::test]
 async fn rate_limit() {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -697,6 +779,270 @@ async fn rate_limit() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 303);
+}
+
+/// With `edge_secret` set, every request must carry exactly one matching
+/// X-WSB-Edge-Auth or it is 403 (reported as `forbidden`); a matching
+/// request trusts CF-Connecting-IP regardless of the peer address, and
+/// the edge header is never forwarded upstream.
+#[tokio::test]
+async fn edge_secret_gates_and_trusts_cf_ip() {
+    let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
+    let db = user_db();
+    let secret = "e".repeat(40);
+    let (proxy, monitor_addr, _serve) = spawn_proxy_serve(
+        &upstream,
+        10,
+        Limits::default(),
+        &db,
+        Some(secret.clone()),
+        std::future::pending(),
+    )
+    .await;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let mut monitor = MonitorClient::connect(monitor_addr);
+
+    // Missing header → 403 on every path, including /robots.txt and /__wsb/*.
+    for path in ["/", "/robots.txt", "/__wsb/login"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), 403, "{path}");
+    }
+    // A wrong value, and a duplicated (even correct) value → 403.
+    let resp = client
+        .get(format!("{base}/"))
+        .header("x-wsb-edge-auth", "wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let resp = client
+        .get(format!("{base}/"))
+        .header("x-wsb-edge-auth", &secret)
+        .header("x-wsb-edge-auth", &secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    for _ in 0..5 {
+        assert_eq!(monitor.event()["kind"], "forbidden");
+    }
+
+    // Correct header: CF-Connecting-IP is trusted for the event ip and the
+    // stamped X-Forwarded-For, and the edge header never reaches upstream.
+    let cf = "198.51.100.9";
+    let resp = client
+        .post(format!("{base}/__wsb/login"))
+        .header("x-wsb-edge-auth", &secret)
+        .header("cf-connecting-ip", cf)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", "same-origin")
+        .body("user=alice&phrase=Correct-Horse-Battery-42&next=%2F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 303);
+    let token = set_cookie_values(&resp)[0]
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("wsb_session=")
+        .unwrap()
+        .to_string();
+    let event = monitor.event();
+    assert_eq!(event["kind"], "login_succeeded");
+    assert_eq!(event["ip"], cf);
+
+    let resp = client
+        .get(format!("{base}/dump"))
+        .header("x-wsb-edge-auth", &secret)
+        .header(header::COOKIE, format!("wsb_session={token}"))
+        .header("cf-connecting-ip", cf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains(&format!("x-forwarded-for: {cf}")), "{body}");
+    assert!(
+        !body.contains("x-wsb-edge-auth"),
+        "edge header leaked: {body}"
+    );
+
+    // The login rate limit is keyed on the trusted CF IP: 10 failures
+    // from one CF IP get 429 while another CF IP is unaffected.
+    let cf = "203.0.113.50";
+    for _ in 0..10 {
+        let resp = client
+            .post(format!("{base}/__wsb/login"))
+            .header("x-wsb-edge-auth", &secret)
+            .header("cf-connecting-ip", cf)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("sec-fetch-site", "same-origin")
+            .body("user=alice&phrase=wrong&next=%2F")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+    let resp = client
+        .post(format!("{base}/__wsb/login"))
+        .header("x-wsb-edge-auth", &secret)
+        .header("cf-connecting-ip", cf)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", "same-origin")
+        .body("user=alice&phrase=Correct-Horse-Battery-42&next=%2F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
+    let resp = client
+        .post(format!("{base}/__wsb/login"))
+        .header("x-wsb-edge-auth", &secret)
+        .header("cf-connecting-ip", "203.0.113.51")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", "same-origin")
+        .body("user=alice&phrase=wrong&next=%2F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+}
+
+/// The global failure budget caps total failed logins across all client
+/// IPs: forged CF-Connecting-IP values cannot buy more guesses. A
+/// successful (or errored) attempt refunds its global reservation.
+#[tokio::test]
+async fn global_login_failure_budget() {
+    let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
+    let limits = Limits {
+        max_global_failures: 3,
+        global_failure_window: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let (proxy, monitor_addr, _db) = spawn_proxy_full(&upstream, 100, limits).await;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let mut monitor = MonitorClient::connect(monitor_addr);
+
+    let login = |cf: &str, phrase: &str| {
+        let client = client.clone();
+        let base = base.clone();
+        let cf = cf.to_string();
+        let phrase = phrase.to_string();
+        async move {
+            client
+                .post(format!("{base}/__wsb/login"))
+                .header("CF-Connecting-IP", cf)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("sec-fetch-site", "same-origin")
+                .body(format!("user=alice&phrase={phrase}&next=%2F"))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 3 failures from 3 different IPs fill the global budget; the 4th IP's
+    // attempt is refused 429 with kind login_throttled.
+    for i in 0..3 {
+        let resp = login(&format!("203.0.113.{i}"), "wrong").await;
+        assert_eq!(resp.status(), 401);
+    }
+    let resp = login("203.0.113.9", "wrong").await;
+    assert_eq!(resp.status(), 429);
+    let kinds: Vec<String> = (0..4)
+        .map(|_| monitor.event()["kind"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "login_failed",
+            "login_failed",
+            "login_failed",
+            "login_throttled"
+        ],
+        "{kinds:?}"
+    );
+}
+
+/// `upstream_max_buf_size` (64 KiB default) bounds the buffer an upstream
+/// connection grows: a header block far over it gets the client a 502
+/// without breaking the pool, while ~32 KiB is accepted.
+#[tokio::test]
+async fn upstream_response_header_buf_limit() {
+    let upstream = spawn_raw_upstream().await;
+    let proxy = spawn_proxy(&upstream).await;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+    let get = |path: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .header(header::COOKIE, format!("wsb_session={token}"))
+    };
+
+    // ~100 KiB header does not fit the 64 KiB upstream buffer → 502.
+    let resp = get("/big").send().await.unwrap();
+    assert_eq!(resp.status(), 502);
+    // The pool survives: a plain request still gets through.
+    let resp = get("/ok").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    // ~32 KiB fits and is delivered intact.
+    let resp = get("/mid").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().contains_key("x-mid"));
+
+    // With the buffer clamped to the 8192 minimum, even /mid is a 502.
+    let limits = Limits {
+        upstream_max_buf_size: 8192,
+        ..Limits::default()
+    };
+    let proxy2 = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base2 = format!("http://{proxy2}");
+    let token = login_token(&client, &base2).await;
+    let resp = client
+        .get(format!("{base2}/mid"))
+        .header(header::COOKIE, format!("wsb_session={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+}
+
+#[tokio::test]
+async fn global_budget_success_refunds() {
+    let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
+    let limits = Limits {
+        max_global_failures: 3,
+        global_failure_window: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let (proxy, _monitor_addr, _db) = spawn_proxy_full(&upstream, 100, limits).await;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let mut i = 0;
+    let mut login = |phrase: &str| {
+        i += 1;
+        client
+            .post(format!("{base}/__wsb/login"))
+            .header("CF-Connecting-IP", format!("203.0.113.{i}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("sec-fetch-site", "same-origin")
+            .body(format!("user=alice&phrase={phrase}&next=%2F"))
+            .send()
+    };
+
+    // 2 failures, a success (refunds its global reservation), 1 more
+    // failure: all allowed — only failures count toward the 3.
+    for phrase in ["wrong", "wrong", "Correct-Horse-Battery-42", "wrong"] {
+        let expected = if phrase == "wrong" { 401 } else { 303 };
+        let resp = login(phrase).await.unwrap();
+        assert_eq!(resp.status(), expected, "{phrase}");
+    }
+    // Budget holds 3 failures now; the next attempt is throttled.
+    let resp = login("wrong").await.unwrap();
+    assert_eq!(resp.status(), 429);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1036,6 +1382,26 @@ fn run_add_user(dir: &PathBuf, input: &str) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+/// The phrase used for the monitor in CLI tests (meets the strength rules).
+const MONITOR_PHRASE: &str = "monitor test phrase 99!";
+
+fn run_set_monitor_passphrase(dir: &PathBuf, input: &str) -> std::process::Output {
+    let mut child = bin()
+        .arg("set-monitor-passphrase")
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn serve_fails_with(dir: &PathBuf, needle: &str) {
     let out = bin().arg("serve").current_dir(dir).output().unwrap();
     assert!(!out.status.success());
@@ -1085,12 +1451,23 @@ fn cli_usage() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
     }
+    // A non-UTF-8 argument exits 2 with usage — no panic on args().
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let out = bin()
+            .arg(std::ffi::OsString::from_vec(vec![0x66, 0x80]))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
+    }
 }
 
 #[test]
 fn cli_requires_config() {
     let dir = temp_dir();
-    for cmd in ["serve", "add-user"] {
+    for cmd in ["serve", "add-user", "set-monitor-passphrase"] {
         let out = bin().arg(cmd).current_dir(&dir).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{cmd}");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1196,6 +1573,108 @@ fn cli_monitor_must_be_loopback() {
         stderr.contains("monitor_addr must be a loopback"),
         "{stderr}"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Spawn `serve` and return the child plus the address on its
+/// "monitor on ADDR (...)" line.
+fn spawn_serve_monitor(dir: &PathBuf) -> (std::process::Child, SocketAddr) {
+    let mut child = bin()
+        .arg("serve")
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut r = BufReader::new(child.stdout.take().unwrap());
+    let mut found = None;
+    for _ in 0..10 {
+        let mut line = String::new();
+        if r.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if let Some((_, rest)) = line.split_once("monitor on ") {
+            found = Some(rest.split_whitespace().next().unwrap().parse().unwrap());
+            break;
+        }
+    }
+    match found {
+        Some(addr) => {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut r, &mut std::io::sink());
+            });
+            (child, addr)
+        }
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("serve printed no 'monitor on' line");
+        }
+    }
+}
+
+/// A TCP monitor refuses to start without a pass phrase; with the file in
+/// place it serves `daily_counts` only after the phrase is sent.
+#[test]
+fn cli_tcp_monitor_passphrase() {
+    let dir = config_dir();
+    assert!(
+        run_add_user(&dir, "alice Correct-Horse-Battery-42\n")
+            .status
+            .success()
+    );
+    // The default config's monitor is TCP: serve refuses without the file.
+    let out = bin().arg("serve").current_dir(&dir).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is a TCP port, which needs a monitor pass phrase"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("set-monitor-passphrase"), "{stderr}");
+
+    // A weak phrase is refused and writes nothing.
+    let out = run_set_monitor_passphrase(&dir, "short\n");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("too weak"), "{stderr}");
+    assert!(!dir.join("monitor-passphrase").exists());
+
+    let out = run_set_monitor_passphrase(&dir, &format!("{MONITOR_PHRASE}\n"));
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("monitor-passphrase").exists());
+
+    edit_config(
+        &dir.join("config.toml"),
+        "monitor_addr",
+        "monitor_addr = \"127.0.0.1:0\"",
+    );
+    let (mut child, mon) = spawn_serve_monitor(&dir);
+
+    let read_line = |r: &mut BufReader<std::net::TcpStream>| {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        line
+    };
+    // A wrong phrase gets the failure line and a close.
+    let s = std::net::TcpStream::connect(mon).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    assert!(read_line(&mut r).contains("auth_required"));
+    (&s).write_all(b"a wrong phrase 000?\n").unwrap();
+    assert!(read_line(&mut r).contains("authentication failed"));
+    assert_eq!(read_line(&mut r), "");
+    // The right phrase gets daily_counts.
+    let s = std::net::TcpStream::connect(mon).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    assert!(read_line(&mut r).contains("auth_required"));
+    (&s).write_all(format!("{MONITOR_PHRASE}\n").as_bytes())
+        .unwrap();
+    assert!(read_line(&mut r).contains("\"daily_counts\""));
+
+    child.kill().unwrap();
+    child.wait().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1579,6 +2058,9 @@ async fn restart_keeps_eviction_order() {
     edit_config(&config, "monitor_addr", "monitor_addr = \"127.0.0.1:0\"");
     edit_config(&config, "upstream", &format!("upstream = \"{upstream}\""));
     edit_config(&config, "cookie_secure", "cookie_secure = false");
+    // The TCP monitor needs a pass phrase file next to the config.
+    let out = run_set_monitor_passphrase(&dir, &format!("{MONITOR_PHRASE}\n"));
+    assert!(out.status.success(), "{out:?}");
     let client = client();
 
     let (mut child, addr) = spawn_serve_bound(&dir);
@@ -2387,10 +2869,11 @@ async fn shutdown_drains_with_deadline() {
     let db = user_db();
     // With no connections, shutdown returns promptly.
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let (_, _, serve) = spawn_proxy_serve(&upstream, 100, Limits::default(), &db, async move {
-        let _ = rx.await;
-    })
-    .await;
+    let (_, _, serve) =
+        spawn_proxy_serve(&upstream, 100, Limits::default(), &db, None, async move {
+            let _ = rx.await;
+        })
+        .await;
     tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), serve)
         .await
@@ -2402,7 +2885,7 @@ async fn shutdown_drains_with_deadline() {
         ..Limits::default()
     };
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let (proxy, _, serve) = spawn_proxy_serve(&upstream, 100, limits, &db, async move {
+    let (proxy, _, serve) = spawn_proxy_serve(&upstream, 100, limits, &db, None, async move {
         let _ = rx.await;
     })
     .await;
@@ -2549,9 +3032,10 @@ async fn host_header_validated() {
             "GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n",
             "400",
         ),
-        // Empty, and a port that is not a number.
+        // Empty, a port that is not a number, and a signed port.
         ("GET / HTTP/1.1\r\nHost: \r\n\r\n", "400"),
         ("GET / HTTP/1.1\r\nHost: x:abc\r\n\r\n", "400"),
+        ("GET / HTTP/1.1\r\nHost: example.com:+80\r\n\r\n", "400"),
         // An absolute-form URI whose authority disagrees with Host.
         (
             "GET http://other.example/ HTTP/1.1\r\nHost: {proxy}\r\n\r\n",
@@ -2574,7 +3058,9 @@ async fn host_header_validated() {
 
 /// Client-supplied forwarding headers are stripped; only the gate's own
 /// X-Forwarded-* stamps reach upstream, and a duplicated CF-Connecting-IP
-/// fails closed to the peer address.
+/// fails closed to the peer address. Runs under `edge_secret = ""`, so
+/// believing a loopback client's CF-Connecting-IP here is the documented
+/// empty-secret loopback-trust contract (see edge_secret_gates_and_trusts_cf_ip).
 #[tokio::test]
 async fn forwarding_headers_scrubbed() {
     let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
@@ -2647,18 +3133,31 @@ async fn forwarding_headers_scrubbed() {
     assert!(body.contains("x-forwarded-for: 127.0.0.1"), "{body}");
 }
 
-/// Any path segment that decodes to `__wsb` (any case, percent-encoded, in
-/// any position) is the gate's namespace and is never forwarded.
-#[tokio::test]
+/// Any path segment that decodes to `__wsb` (any case, percent-encoded
+/// — including encoded separators and repeated decoding — in any
+/// position) is the gate's namespace and is never forwarded.
+#[tokio::test(flavor = "multi_thread")]
 async fn reserved_paths_never_forwarded() {
     let hits = Arc::new(AtomicUsize::new(0));
     let upstream = spawn_upstream(hits.clone()).await;
-    let proxy = spawn_proxy(&upstream).await;
+    let (proxy, monitor_addr) = spawn_proxy_with_monitor(&upstream, 10).await;
+    let mut m = MonitorClient::connect(monitor_addr);
     let base = format!("http://{proxy}");
     let client = client();
     let token = login_token(&client, &base).await;
+    assert_eq!(m.event()["kind"], "login_succeeded");
 
-    for path in ["/__WSB/login", "/__wsb", "/a/__wsb/x", "/%5f%5Fwsb/x"] {
+    for path in [
+        "/__WSB/login",
+        "/__wsb",
+        "/a/__wsb/x",
+        "/%5f%5Fwsb/x",
+        "/x%2f__wsb/login",
+        "/x%5c__wsb",
+        "/%255f%255fwsb/x",
+        "/x%252f__wsb",
+        "/%25255f%25255fwsb",
+    ] {
         let resp = client
             .get(format!("{base}{path}"))
             .header(header::COOKIE, format!("wsb_session={token}"))
@@ -2671,20 +3170,28 @@ async fn reserved_paths_never_forwarded() {
             "nosniff",
             "{path}"
         );
+        assert_eq!(m.event()["kind"], "reserved", "{path}");
     }
-    // Lookalikes are ordinary paths and do forward.
-    let resp = client
-        .get(format!("{base}/__wsbx"))
-        .header(header::COOKIE, format!("wsb_session={token}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
     assert_eq!(
         hits.load(Ordering::SeqCst),
-        1,
+        0,
         "reserved paths hit upstream"
     );
+
+    // Lookalikes and ordinary encoded separators are ordinary paths and
+    // do forward.
+    for path in ["/__wsbx", "/a%2fb"] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .header(header::COOKIE, format!("wsb_session={token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        let e = m.event();
+        assert_eq!(e["kind"], "proxied", "{path}: {e}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "forwarded paths");
 }
 
 /// The monitor sees the path with a '?' marking a query — never its contents.
@@ -2702,4 +3209,506 @@ async fn monitor_path_never_contains_query() {
     assert_eq!(e["kind"], "login_page", "{e}");
     assert_eq!(e["path"], "/callback?", "{e}");
     assert!(!e.to_string().contains("s3cret-value"), "{e}");
+
+    // A path over the cap is cut to 1023 bytes so the '?' marker still
+    // fits (and `truncated` is set); a short path is unchanged.
+    let long = format!("/{}", "p".repeat(1100));
+    client()
+        .get(format!("http://{proxy}{long}?code=s3cret-value"))
+        .send()
+        .await
+        .unwrap();
+    let e = m.event();
+    let path = e["path"].as_str().unwrap();
+    assert!(path.ends_with('?'), "{e}");
+    assert_eq!(path.len(), 1024, "{e}");
+    assert_eq!(e["truncated"], true, "{e}");
+}
+
+// ---------------------------------------------------------------------
+// Item 3/5: raw upstream + raw client probes
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum ProbeUp {
+    /// Read the declared Content-Length fully, then reply 200 "ok".
+    DrainThenReply,
+    /// Reply 200 "ok" immediately, then read the declared body before
+    /// serving the next request on this connection.
+    ReplyFirst,
+    /// Chunked 200 immediately, then one chunk every 300ms until the
+    /// connection dies.
+    DripChunks,
+    /// Chunked 200 carrying a Set-Cookie trailer for wsb_session.
+    Trailers,
+}
+
+/// Raw-TCP keep-alive upstream for the item-3/5 tests; logs every body
+/// read, EOF and error into `log` ("conn N: ..." lines).
+async fn spawn_probe_upstream(behavior: ProbeUp) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let outer = log.clone();
+    tokio::spawn(async move {
+        let mut n = 0usize;
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            n += 1;
+            let log = outer.clone();
+            tokio::spawn(async move {
+                let push = |m: String| log.lock().unwrap().push(format!("conn {n}: {m}"));
+                let mut buf: Vec<u8> = Vec::new();
+                'conn: loop {
+                    let head_end = loop {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                        let mut tmp = [0u8; 8192];
+                        match s.read(&mut tmp).await {
+                            Ok(0) => {
+                                push("EOF during headers".into());
+                                return;
+                            }
+                            Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                            Err(e) => {
+                                push(format!("read error {e}"));
+                                return;
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut body_start = buf.split_off(head_end + 4);
+                    let first = head.lines().next().unwrap_or("").to_string();
+                    push(format!("headers for {first}"));
+                    let cl: usize = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse().ok())
+                        .unwrap_or(0);
+
+                    let mut total = body_start.len();
+                    if total > 0 {
+                        push(format!("read {total} body bytes (total {total})"));
+                    }
+                    match behavior {
+                        ProbeUp::DrainThenReply | ProbeUp::ReplyFirst => {
+                            if matches!(behavior, ProbeUp::ReplyFirst)
+                                && s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            // Read until the declared body is done (or the
+                            // connection dies), then answer/serve on.
+                            while total < cl {
+                                let mut tmp = [0u8; 8192];
+                                match s.read(&mut tmp).await {
+                                    Ok(0) => {
+                                        push("EOF".into());
+                                        return;
+                                    }
+                                    Ok(k) => {
+                                        total += k;
+                                        push(format!("read {k} body bytes (total {total})"));
+                                    }
+                                    Err(e) => {
+                                        push(format!("read error {e}"));
+                                        return;
+                                    }
+                                }
+                            }
+                            if matches!(behavior, ProbeUp::DrainThenReply)
+                                && s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            body_start.clear();
+                            continue 'conn;
+                        }
+                        ProbeUp::DripChunks => {
+                            if s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            for _ in 0..20 {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                if s.write_all(b"1\r\nx\r\n").await.is_err() {
+                                    return;
+                                }
+                            }
+                            return;
+                        }
+                        ProbeUp::Trailers => {
+                            if s.write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: Set-Cookie\r\n\r\n2\r\nok\r\n0\r\nSet-Cookie: wsb_session=x\r\n\r\n",
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), log)
+}
+
+/// Read the downstream side until EOF or error; returns (bytes, ended by
+/// EOF, ms to finish).
+async fn read_to_end(
+    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    timeout: Duration,
+) -> (Vec<u8>, bool, u128) {
+    use tokio::io::AsyncReadExt;
+    let start = std::time::Instant::now();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let result = tokio::time::timeout(timeout, async {
+        loop {
+            match rd.read(&mut tmp).await {
+                Ok(0) => return true,
+                Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                Err(_) => return false,
+            }
+        }
+    })
+    .await;
+    (buf, result.unwrap_or(false), start.elapsed().as_millis())
+}
+
+fn post_head(proxy: SocketAddr, token: &str, path: &str, len: usize) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: {proxy}\r\nCookie: wsb_session={token}\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\n\r\n"
+    )
+}
+
+/// (a) S1: a buffering upstream + stalled upload → 504, upstream sees
+/// EOF, the client connection is closed, the permit is freed, and bytes
+/// written after the 504 never reach upstream.
+#[tokio::test]
+async fn stalled_upload_504_closes_both_sides() {
+    use tokio::io::AsyncWriteExt;
+    let (upstream, ulog) = spawn_probe_upstream(ProbeUp::DrainThenReply).await;
+    let limits = Limits {
+        max_upstream_requests: 1,
+        upstream_response_timeout: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    wr.write_all(post_head(proxy, &token, "/up", 1000).as_bytes())
+        .await
+        .unwrap();
+    wr.write_all(&[b'x'; 10]).await.unwrap();
+
+    let (resp, eof, ms) = read_to_end(&mut rd, Duration::from_secs(2)).await;
+    let text = String::from_utf8_lossy(&resp).to_string();
+    assert!(text.contains("504"), "no 504 in: {text}");
+    assert!(eof, "client connection was not closed");
+    assert!(ms < 2000, "response took {ms}ms");
+
+    // Bytes written after the 504 may be accepted by TCP but must never
+    // reach the upstream.
+    let _ = wr.write_all(&[b'y'; 100]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log = ulog.lock().unwrap().clone();
+    assert!(
+        log.iter().any(|l| l.contains("EOF") || l.contains("error")),
+        "upstream saw no connection end: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|l| l.contains("total 110")),
+        "post-504 bytes reached upstream: {log:?}"
+    );
+    drop(log);
+
+    // The permit is free again.
+    let resp = client
+        .get(format!("{base}/probe"))
+        .header(header::COOKIE, format!("wsb_session={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+/// (b) S2: a steadily dripped upload still hits the *total* response
+/// timeout — the 500ms deadline is from request start, not idle time.
+#[tokio::test]
+async fn dripped_upload_still_504s() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (upstream, _ulog) = spawn_probe_upstream(ProbeUp::DrainThenReply).await;
+    let limits = Limits {
+        max_upstream_requests: 1,
+        upstream_response_timeout: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    wr.write_all(post_head(proxy, &token, "/up", 1000).as_bytes())
+        .await
+        .unwrap();
+    let writer = tokio::spawn(async move {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if wr.write_all(b"x").await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let start = std::time::Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(2) {
+            panic!("no response within 2s");
+        }
+        match tokio::time::timeout(Duration::from_secs(2), rd.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(k)) => buf.extend_from_slice(&tmp[..k]),
+            Err(_) => panic!("read timed out"),
+        }
+        if find_bytes(&buf, b"\r\n\r\n").is_some() {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).to_string();
+    assert!(text.contains("504"), "no 504 in: {text}");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    writer.abort();
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// (c) S3b: an early complete upstream reply ends the upload: the client
+/// connection is closed shortly after the 200, the upstream connection
+/// sees EOF, and later body bytes never reach it.
+#[tokio::test]
+async fn early_reply_ends_upload_and_closes() {
+    use tokio::io::AsyncWriteExt;
+    let (upstream, ulog) = spawn_probe_upstream(ProbeUp::ReplyFirst).await;
+    let limits = Limits {
+        max_upstream_requests: 1,
+        upstream_response_timeout: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    wr.write_all(post_head(proxy, &token, "/up", 1000).as_bytes())
+        .await
+        .unwrap();
+    wr.write_all(&[b'x'; 10]).await.unwrap();
+
+    // The write half stays open (S3's earlier close was a harness bug);
+    // the gate must be the one that ends the connection.
+    let (resp, eof, ms) = read_to_end(&mut rd, Duration::from_secs(2)).await;
+    let text = String::from_utf8_lossy(&resp).to_string();
+    assert!(text.contains("200 OK"), "no 200 in: {text}");
+    assert!(eof, "client connection stayed open after the early 200");
+    assert!(ms < 1000, "close took {ms}ms after the response");
+
+    // Bytes written now cannot reach upstream; the connection is gone.
+    let _ = wr.write_all(&[b'y'; 100]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log = ulog.lock().unwrap().clone();
+    assert!(
+        log.iter().any(|l| l.contains("EOF") || l.contains("error")),
+        "upstream conn did not end: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|l| l.contains("total 110")),
+        "post-response bytes reached upstream: {log:?}"
+    );
+}
+
+/// (d) An early reply after a *complete* upload doesn't hurt keep-alive:
+/// a second request on the same client connection is served.
+#[tokio::test]
+async fn early_reply_complete_upload_keepalive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (upstream, _ulog) = spawn_probe_upstream(ProbeUp::ReplyFirst).await;
+    let limits = Limits {
+        max_upstream_requests: 1,
+        upstream_response_timeout: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    wr.write_all(post_head(proxy, &token, "/up", 10).as_bytes())
+        .await
+        .unwrap();
+    wr.write_all(&[b'x'; 10]).await.unwrap();
+    wr.write_all(
+        format!("GET /ok HTTP/1.1\r\nHost: {proxy}\r\nCookie: wsb_session={token}\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let ok = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match rd.read(&mut tmp).await {
+                Ok(0) => return false,
+                Ok(k) => {
+                    buf.extend_from_slice(&tmp[..k]);
+                    if buf.windows(12).filter(|w| *w == b"HTTP/1.1 200").count() >= 2 {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    let text = String::from_utf8_lossy(&buf).to_string();
+    assert!(ok, "second request on the same connection failed: {text}");
+}
+
+/// (e) upstream_exchange_max caps a running response body, not just the
+/// header wait: a dripping response is cut off at the deadline and the
+/// upstream permit is freed.
+#[tokio::test]
+async fn exchange_max_cuts_dripping_response() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (upstream, _ulog) = spawn_probe_upstream(ProbeUp::DripChunks).await;
+    let limits = Limits {
+        max_upstream_requests: 1,
+        upstream_exchange_max: Some(Duration::from_secs(1)),
+        ..Limits::default()
+    };
+    let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    wr.write_all(
+        format!("GET /drip HTTP/1.1\r\nHost: {proxy}\r\nCookie: wsb_session={token}\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let start = std::time::Instant::now();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let ended = loop {
+        if start.elapsed() > Duration::from_secs(3) {
+            break false;
+        }
+        match tokio::time::timeout(Duration::from_secs(3), rd.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break true,
+            Ok(Ok(k)) => buf.extend_from_slice(&tmp[..k]),
+            Err(_) => break false,
+        }
+    };
+    assert!(
+        ended,
+        "response was not cut off by upstream_exchange_max ({} bytes read)",
+        buf.len()
+    );
+    assert!(start.elapsed() < Duration::from_millis(2500));
+    assert!(String::from_utf8_lossy(&buf).contains("200 OK"));
+
+    // The permit is free again.
+    let resp = client
+        .get(format!("{base}/probe"))
+        .header(header::COOKIE, format!("wsb_session={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+/// (f) Request trailers are dropped: a chunked POST carrying a trailer
+/// reaches the upstream with its data but no trailers frame.
+#[tokio::test]
+async fn request_trailers_dropped() {
+    use tokio::io::AsyncWriteExt;
+    let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
+    let proxy = spawn_proxy(&upstream).await;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    let req = format!(
+        "POST /trailers HTTP/1.1\r\nHost: {proxy}\r\nCookie: wsb_session={token}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nTrailer: X-Evil\r\n\r\n3\r\nabc\r\n0\r\nX-Evil: 1\r\n\r\n"
+    );
+    wr.write_all(req.as_bytes()).await.unwrap();
+    let (resp, _, _) = read_to_end(&mut rd, Duration::from_secs(3)).await;
+    let text = String::from_utf8_lossy(&resp).to_string();
+    assert!(
+        text.contains("trailers:false data:3"),
+        "upstream report: {text}"
+    );
+}
+
+/// (g) Response trailers are dropped: an upstream that ends its chunked
+/// body with a Set-Cookie trailer produces no trailer on the wire.
+#[tokio::test]
+async fn response_trailers_dropped() {
+    use tokio::io::AsyncWriteExt;
+    let (upstream, _ulog) = spawn_probe_upstream(ProbeUp::Trailers).await;
+    let proxy = spawn_proxy(&upstream).await;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    wr.write_all(
+        format!(
+            "GET /t HTTP/1.1\r\nHost: {proxy}\r\nCookie: wsb_session={token}\r\nTE: trailers\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let (resp, _, _) = read_to_end(&mut rd, Duration::from_secs(3)).await;
+    let text = String::from_utf8_lossy(&resp).to_string();
+    assert!(text.contains("200 OK"), "{text}");
+    assert!(text.contains("\r\nok\r\n") || text.contains("ok"), "{text}");
+    assert!(
+        !text.contains("wsb_session=x") && !text.contains("Set-Cookie"),
+        "trailer leaked: {text}"
+    );
 }

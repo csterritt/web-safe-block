@@ -126,12 +126,16 @@ pub fn hash_phrase(salt: &str, phrase: &str) -> Result<String, argon2::Error> {
     .expect("fixed argon2 parameters are valid");
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; ARGON2_OUT_LEN];
-    argon2.hash_password_into(
-        normalize_phrase(phrase).as_bytes(),
-        salt.as_bytes(),
-        &mut out,
-    )?;
+    let normalized = zeroize::Zeroizing::new(normalize_phrase(phrase));
+    argon2.hash_password_into(normalized.as_bytes(), salt.as_bytes(), &mut out)?;
     Ok(to_hex(&out))
+}
+
+/// Constant-time check that `phrase` hashes under `salt` to `expected_hex`;
+/// shared by user logins and the monitor pass phrase.
+pub fn verify_phrase(salt: &str, phrase: &str, expected_hex: &str) -> Result<bool, argon2::Error> {
+    let computed = hash_phrase(salt, phrase)?;
+    Ok(hex_eq(&computed, expected_hex))
 }
 
 /// Column names of `table`, or an empty Vec if it does not exist.
@@ -160,6 +164,141 @@ fn stale_schema_err(path: &Path) -> String {
          web-safe-block add-user < users.txt",
         path.display()
     )
+}
+
+/// Column (name, declared type, NOT NULL) tuples of `table`, or an empty
+/// Vec if it does not exist.
+fn table_info(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, String, bool)>> {
+    conn.prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+            ))
+        })?
+        .collect()
+}
+
+/// Key columns (name, collation) of every UNIQUE index on `table`.
+fn unique_indexes(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Vec<(String, String)>>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA index_list({table})"))?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, unique)| *unique != 0)
+        .map(|(n, _)| n)
+        .collect();
+    drop(stmt);
+    let mut out = Vec::new();
+    for idx in names {
+        let mut stmt = conn.prepare(&format!("PRAGMA index_xinfo({idx})"))?;
+        let cols: Vec<(String, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, _, key)| *key != 0)
+            .filter_map(|(name, coll, _)| name.map(|n| (n, coll)))
+            .collect();
+        out.push(cols);
+    }
+    Ok(out)
+}
+
+/// The first structural schema problem found in the db, if any. A table
+/// that exists must have exactly the expected columns — same (name,
+/// declared type, NOT NULL), no extras — plus the UNIQUE constraints and
+/// the sessions→users foreign key the code relies on. Missing tables are
+/// fine: `init` creates them on read-write paths and `list-users` does
+/// not need `sessions`.
+fn schema_problem(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    const EXPECTED: &[(&str, &[(&str, &str)])] = &[
+        (
+            "users",
+            &[
+                ("user_name", "TEXT"),
+                ("salt", "TEXT"),
+                ("pass_phrase", "TEXT"),
+                ("is_admin", "BOOLEAN"),
+            ],
+        ),
+        (
+            "sessions",
+            &[
+                ("user_name", "TEXT"),
+                ("cookie_string", "TEXT"),
+                ("timestamp", "INTEGER"),
+                ("created", "INTEGER"),
+            ],
+        ),
+    ];
+    for &(table, cols) in EXPECTED {
+        let actual = table_info(conn, table)?;
+        if actual.is_empty() {
+            continue;
+        }
+        for &(name, ty) in cols {
+            match actual.iter().find(|(n, _, _)| n == name) {
+                None => return Ok(Some(format!("{table} is missing column {name}"))),
+                Some((_, aty, not_null)) => {
+                    if !aty.eq_ignore_ascii_case(ty) || !not_null {
+                        return Ok(Some(format!("{table}.{name} must be {ty} NOT NULL")));
+                    }
+                }
+            }
+        }
+        for (n, _, _) in &actual {
+            if !cols.iter().any(|&(name, _)| name == n) {
+                return Ok(Some(format!("{table} has unexpected column {n}")));
+            }
+        }
+    }
+    if !table_info(conn, "users")?.is_empty()
+        && !unique_indexes(conn, "users")?.iter().any(|cols| {
+            cols.len() == 1 && cols[0].0 == "user_name" && cols[0].1.eq_ignore_ascii_case("nocase")
+        })
+    {
+        return Ok(Some("users.user_name must be UNIQUE COLLATE NOCASE".into()));
+    }
+    if !table_info(conn, "sessions")?.is_empty() {
+        if !unique_indexes(conn, "sessions")?
+            .iter()
+            .any(|cols| cols.len() == 1 && cols[0].0 == "cookie_string")
+        {
+            return Ok(Some("sessions.cookie_string must be UNIQUE".into()));
+        }
+        let mut stmt = conn.prepare("PRAGMA foreign_key_list(sessions)")?;
+        let fk_ok = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|(t, from, to, on_delete)| {
+                t == "users"
+                    && from == "user_name"
+                    && to.as_deref() == Some("user_name")
+                    && on_delete.eq_ignore_ascii_case("cascade")
+            });
+        if !fk_ok {
+            return Ok(Some(
+                "sessions must reference users(user_name) ON DELETE CASCADE".into(),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// Create an empty db file mode 0600 so SQLite opens it owner-only;
@@ -212,7 +351,7 @@ fn exposed_files(path: &Path) -> Vec<(PathBuf, u32)> {
 /// Warn (never chmod) if an existing db or its WAL sidecars are accessible
 /// to group/other users.
 #[cfg(unix)]
-fn warn_if_exposed(path: &Path) {
+pub(crate) fn warn_if_exposed(path: &Path) {
     let exposed = exposed_files(path);
     if exposed.is_empty() {
         return;
@@ -233,7 +372,7 @@ fn warn_if_exposed(path: &Path) {
 }
 
 #[cfg(not(unix))]
-fn warn_if_exposed(_path: &Path) {}
+pub(crate) fn warn_if_exposed(_path: &Path) {}
 
 enum OpenKind {
     /// `add-user`: create the file if missing; no users table required.
@@ -296,6 +435,14 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
     if stale_schema(&conn).map_err(cannot_open)? {
         return Err(stale_schema_err(path));
     }
+    if let Some(what) = schema_problem(&conn).map_err(cannot_open)? {
+        return Err(format!(
+            "{} has an unexpected schema: {what}; stop serve, move users.db together with \
+             users.db-wal and users.db-shm aside, and re-add users with: \
+             web-safe-block add-user < users.txt",
+            path.display()
+        ));
+    }
     if matches!(kind, OpenKind::Serve | OpenKind::ReadOnly) && users == Some(0) {
         return Err(format!(
             "users database {} has no users; {hint}",
@@ -353,34 +500,131 @@ pub fn list_users(conn: &Connection) -> rusqlite::Result<Vec<User>> {
         .collect()
 }
 
+/// Longest stdin line `add-user` accepts, newline excluded.
+const MAX_LINE: usize = 1024;
+
 /// Read `user-name pass phrase words...` lines and insert them. Bad lines are
 /// reported to `err` and skipped. Returns (added, skipped).
 ///
-/// All lines are read and every Argon2 hash computed before any transaction
-/// opens, so a long stdin (or a slow typist) never holds a write lock on a
-/// database a live `serve` is using.
+/// Up to 64 valid lines are Argon2-hashed and then inserted in one IMMEDIATE
+/// transaction per batch, so no write lock is held while hashing or while
+/// waiting on stdin — and a database error part-way leaves earlier batches
+/// committed (`err` reports how many were added before the error).
 pub fn add_users(
     conn: &Connection,
     input: impl BufRead,
     err: &mut impl Write,
 ) -> rusqlite::Result<(usize, usize)> {
-    struct Pending {
-        line_no: usize,
-        name: String,
-        salt: String,
-        hash: String,
-        is_admin: bool,
+    add_users_chunked(conn, input, err, 64)
+}
+
+/// Read one line into `buf` — at most MAX_LINE+1 bytes, so an over-long
+/// line is recognizable. Ok(false) at EOF with nothing read.
+fn read_line_capped(input: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+    buf.clear();
+    while buf.len() <= MAX_LINE {
+        let avail = input.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(!buf.is_empty());
+        }
+        let room = MAX_LINE + 1 - buf.len();
+        let n = match avail.iter().position(|b| *b == b'\n') {
+            Some(i) if i < room => i + 1,
+            _ => room,
+        };
+        buf.extend_from_slice(&avail[..n]);
+        input.consume(n);
+        if buf.last() == Some(&b'\n') {
+            return Ok(true);
+        }
     }
+    Ok(true)
+}
+
+/// Discard bytes up to and including the next newline (or EOF), without
+/// storing them.
+fn discard_line(input: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        let avail = input.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(());
+        }
+        match avail.iter().position(|b| *b == b'\n') {
+            Some(i) => {
+                input.consume(i + 1);
+                return Ok(());
+            }
+            None => {
+                let n = avail.len();
+                input.consume(n);
+            }
+        }
+    }
+}
+
+fn add_users_chunked(
+    conn: &Connection,
+    mut input: impl BufRead,
+    err: &mut impl Write,
+    chunk: usize,
+) -> rusqlite::Result<(usize, usize)> {
+    let mut skipped = 0;
+    let mut added = 0;
+    let r = add_users_inner(conn, input.by_ref(), err, chunk, &mut skipped, &mut added);
+    if let Err(e) = r {
+        if added > 0 {
+            let _ = writeln!(err, "added {added} user(s) before the error");
+        }
+        return Err(e);
+    }
+    Ok((added, skipped))
+}
+
+fn add_users_inner(
+    conn: &Connection,
+    mut input: impl BufRead,
+    err: &mut impl Write,
+    chunk: usize,
+    skipped: &mut usize,
+    added: &mut usize,
+) -> rusqlite::Result<()> {
     let mut pending: Vec<Pending> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut skipped = 0;
-    for (i, line) in input.lines().enumerate() {
-        let line_no = i + 1;
-        let line = match line {
+    let mut buf = Vec::new();
+    let mut line_no = 0;
+    loop {
+        match read_line_capped(&mut input, &mut buf) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                let _ = writeln!(err, "line {}: unreadable: {e}", line_no + 1);
+                *skipped += 1;
+                break;
+            }
+        }
+        line_no += 1;
+        if buf.len() == MAX_LINE + 1 && *buf.last().unwrap() != b'\n' {
+            // Over MAX_LINE bytes without a newline: drop the rest.
+            if let Err(e) = discard_line(&mut input) {
+                let _ = writeln!(err, "line {line_no}: unreadable: {e}");
+                *skipped += 1;
+                break;
+            }
+            let _ = writeln!(err, "line {line_no}: skipped: longer than {MAX_LINE} bytes");
+            *skipped += 1;
+            continue;
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        let line = match std::str::from_utf8(&buf) {
             Ok(l) => l,
             Err(e) => {
                 let _ = writeln!(err, "line {line_no}: unreadable: {e}");
-                skipped += 1;
+                *skipped += 1;
                 continue;
             }
         };
@@ -402,7 +646,7 @@ pub fn add_users(
         };
         if let Some(p) = problem {
             let _ = writeln!(err, "line {line_no}: skipped: {p}");
-            skipped += 1;
+            *skipped += 1;
             continue;
         }
         let is_admin = name.to_lowercase().contains("admin");
@@ -423,18 +667,39 @@ pub fn add_users(
                     err,
                     "line {line_no}: skipped: could not hash pass phrase for '{name}': {e}"
                 );
-                skipped += 1;
+                *skipped += 1;
             }
         }
+        if pending.len() >= chunk {
+            commit_users(conn, &pending, err, skipped, added)?;
+            pending.clear();
+        }
     }
+    commit_users(conn, &pending, err, skipped, added)
+}
+
+struct Pending {
+    line_no: usize,
+    name: String,
+    salt: String,
+    hash: String,
+    is_admin: bool,
+}
+
+/// Insert the hashed batch in one IMMEDIATE transaction; a concurrent
+/// writer can never leave a stale read snapshot behind.
+fn commit_users(
+    conn: &Connection,
+    pending: &[Pending],
+    err: &mut impl Write,
+    skipped: &mut usize,
+    added: &mut usize,
+) -> rusqlite::Result<()> {
     if pending.is_empty() {
-        return Ok((0, skipped));
+        return Ok(());
     }
-    // One IMMEDIATE transaction inserts the batch in microseconds; a
-    // concurrent writer can never leave a stale read snapshot behind.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let mut added = 0;
-    for p in &pending {
+    for p in pending {
         let changed = tx.execute(
             "INSERT INTO users (user_name, salt, pass_phrase, is_admin) \
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT(user_name) DO NOTHING",
@@ -446,13 +711,12 @@ pub fn add_users(
                 "line {}: skipped: user '{}' already exists",
                 p.line_no, p.name
             );
-            skipped += 1;
+            *skipped += 1;
         } else {
-            added += 1;
+            *added += 1;
         }
     }
-    tx.commit()?;
-    Ok((added, skipped))
+    tx.commit()
 }
 
 fn user_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -480,7 +744,7 @@ pub struct StoredSession {
 
 /// Access to the users database for `serve`: reads users, writes sessions.
 /// These are blocking calls; async callers should use `spawn_blocking` and
-/// serialize hashing through `AppState::hash_slot`.
+/// serialize hashing through `Config::hash_slot`.
 #[derive(Debug)]
 pub struct UserStore {
     conn: Mutex<Connection>,
@@ -601,19 +865,19 @@ impl UserStore {
                 },
             )
             .optional()?;
-        // Callers serialize hashing (AppState::hash_slot) so at most one
+        // Callers serialize hashing (Config::hash_slot) so at most one
         // 12 MiB Argon2 run happens at a time.
         match row {
             Some((name, salt, hash, is_admin)) => {
                 // A stored row whose salt cannot be hashed is a data error.
-                let computed = hash_phrase(&salt, phrase).map_err(|e| {
+                let ok = verify_phrase(&salt, phrase, &hash).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         1,
                         rusqlite::types::Type::Text,
                         Box::new(e),
                     )
                 })?;
-                Ok(hex_eq(&computed, &hash).then_some(User { name, is_admin }))
+                Ok(ok.then_some(User { name, is_admin }))
             }
             None => {
                 let _ = hash_phrase(DUMMY_SALT, phrase);
@@ -776,6 +1040,48 @@ mod tests {
         let err = String::from_utf8(err).unwrap();
         assert_eq!((added, skipped), (1, 3), "{err}");
         assert!(err.contains("1-64 printable ASCII"), "{err}");
+    }
+
+    #[test]
+    fn add_users_line_cap_and_crlf() {
+        let conn = mem_db();
+        let long = "x".repeat(10 * 1024);
+        // Exactly 1024 bytes ("e " + 1022 phrase chars) is accepted.
+        let edge = format!("e {}1!", "a".repeat(1020));
+        assert_eq!(edge.len(), 1024);
+        let input = format!(
+            "alice Correct Horse Battery Staple 42!\r\n{long}\n{edge}\nbob Correct Horse Battery Staple 42!\n"
+        );
+        let mut err = Vec::new();
+        let (added, skipped) = add_users(&conn, input.as_bytes(), &mut err).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!((added, skipped), (3, 1), "{err}");
+        assert!(
+            err.contains("line 2: skipped: longer than 1024 bytes"),
+            "{err}"
+        );
+        for n in ["alice", "e", "bob"] {
+            assert!(user_exists(&conn, n).unwrap(), "{n}");
+        }
+    }
+
+    #[test]
+    fn add_users_commits_in_chunks() {
+        let conn = mem_db();
+        let mut input = String::new();
+        for i in 0..5 {
+            input.push_str(&format!("user{i} Correct Horse Battery Staple 42!\n"));
+        }
+        // A duplicate name across a chunk boundary is still reported.
+        input.push_str("user1 Correct Horse Battery Staple 42!\n");
+        let mut err = Vec::new();
+        let (added, skipped) = add_users_chunked(&conn, input.as_bytes(), &mut err, 2).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!((added, skipped), (5, 1), "{err}");
+        assert!(err.contains("user 'user1' already exists"), "{err}");
+        for i in 0..5 {
+            assert!(user_exists(&conn, &format!("user{i}")).unwrap());
+        }
     }
 
     #[test]
@@ -1054,6 +1360,182 @@ mod tests {
             assert!(err.contains("predates the current schema"), "{err}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Build a db file with `ddl` in a fresh temp dir; return (dir, path).
+    fn schema_db(ddl: &str) -> (PathBuf, PathBuf) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wsb-schema-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DB_FILE);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(ddl).unwrap();
+        drop(conn);
+        (dir, path)
+    }
+
+    fn assert_schema_rejected(path: &Path, expect: &str) {
+        for err in [
+            open_for_add(path).map(|_| ()).unwrap_err(),
+            open_for_remove(path).map(|_| ()).unwrap_err(),
+            open_read_only(path).map(|_| ()).unwrap_err(),
+            UserStore::open(path).map(|_| ()).unwrap_err(),
+        ] {
+            assert!(err.contains("unexpected schema"), "{err}");
+            assert!(err.contains(expect), "{err}");
+            assert!(err.contains("add-user < users.txt"), "{err}");
+        }
+        // A rejected db is never converted to WAL.
+        assert!(!Path::new(&format!("{}-wal", path.display())).exists());
+        assert!(!Path::new(&format!("{}-shm", path.display())).exists());
+    }
+
+    const VALID_USERS: &str = "CREATE TABLE users (
+        user_name   TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+        salt        TEXT    NOT NULL,
+        pass_phrase TEXT    NOT NULL,
+        is_admin    BOOLEAN NOT NULL
+    )";
+
+    #[test]
+    fn unexpected_schema_rejected() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "CREATE TABLE users (
+                    user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    salt TEXT NOT NULL,
+                    is_admin BOOLEAN NOT NULL
+                )",
+                "users is missing column pass_phrase",
+            ),
+            (
+                "CREATE TABLE users (
+                    user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    salt TEXT NOT NULL,
+                    pass_phrase TEXT NOT NULL
+                )",
+                "users is missing column is_admin",
+            ),
+            (
+                "CREATE TABLE users (
+                    user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    salt TEXT NOT NULL,
+                    pass_phrase TEXT NOT NULL,
+                    is_admin BOOLEAN NOT NULL,
+                    extra TEXT NOT NULL
+                )",
+                "users has unexpected column extra",
+            ),
+            (
+                "CREATE TABLE users (
+                    user_name TEXT NOT NULL UNIQUE,
+                    salt TEXT NOT NULL,
+                    pass_phrase TEXT NOT NULL,
+                    is_admin BOOLEAN NOT NULL
+                )",
+                "users.user_name must be UNIQUE COLLATE NOCASE",
+            ),
+            (
+                "CREATE TABLE users (
+                    user_name TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    pass_phrase TEXT NOT NULL,
+                    is_admin BOOLEAN NOT NULL
+                )",
+                "users.user_name must be UNIQUE COLLATE NOCASE",
+            ),
+            (
+                "CREATE TABLE users (
+                    user_name TEXT,
+                    salt TEXT NOT NULL,
+                    pass_phrase TEXT NOT NULL,
+                    is_admin BOOLEAN NOT NULL
+                )",
+                "users.user_name must be TEXT NOT NULL",
+            ),
+        ];
+        for (ddl, expect) in cases {
+            let (dir, path) = schema_db(ddl);
+            assert_schema_rejected(&path, expect);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn unexpected_sessions_schema_rejected() {
+        let cases: &[(&str, &str)] = &[
+            // `created` present but no cookie_string.
+            (
+                "CREATE TABLE sessions (
+                    user_name TEXT NOT NULL REFERENCES users(user_name) ON DELETE CASCADE,
+                    timestamp INTEGER NOT NULL,
+                    created INTEGER NOT NULL
+                )",
+                "sessions is missing column cookie_string",
+            ),
+            // Right columns but cookie_string not unique.
+            (
+                "CREATE TABLE sessions (
+                    user_name TEXT NOT NULL REFERENCES users(user_name) ON DELETE CASCADE,
+                    cookie_string TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    created INTEGER NOT NULL
+                )",
+                "sessions.cookie_string must be UNIQUE",
+            ),
+            // No foreign key at all.
+            (
+                "CREATE TABLE sessions (
+                    user_name TEXT NOT NULL,
+                    cookie_string TEXT NOT NULL UNIQUE,
+                    timestamp INTEGER NOT NULL,
+                    created INTEGER NOT NULL
+                )",
+                "sessions must reference users(user_name) ON DELETE CASCADE",
+            ),
+            // FK without ON DELETE CASCADE.
+            (
+                "CREATE TABLE sessions (
+                    user_name TEXT NOT NULL REFERENCES users(user_name),
+                    cookie_string TEXT NOT NULL UNIQUE,
+                    timestamp INTEGER NOT NULL,
+                    created INTEGER NOT NULL
+                )",
+                "sessions must reference users(user_name) ON DELETE CASCADE",
+            ),
+            // FK referencing the parent implicitly (`to` is NULL).
+            (
+                "CREATE TABLE sessions (
+                    user_name TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+                    cookie_string TEXT NOT NULL UNIQUE,
+                    timestamp INTEGER NOT NULL,
+                    created INTEGER NOT NULL
+                )",
+                "sessions must reference users(user_name) ON DELETE CASCADE",
+            ),
+        ];
+        for (ddl, expect) in cases {
+            let (dir, path) = schema_db(&format!("{VALID_USERS}; {ddl}"));
+            assert_schema_rejected(&path, expect);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn fresh_and_valid_schema_accepted() {
+        // A freshly created database passes the structural check.
+        let (dir, path) = schema_db("");
+        open_for_add(&path).unwrap();
+        // And so does a fully initialized one.
+        let (dir2, path2) = schema_db(VALID_USERS);
+        open_for_add(&path2).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir2).unwrap();
     }
 
     #[test]

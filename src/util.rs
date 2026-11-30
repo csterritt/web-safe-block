@@ -5,15 +5,20 @@
 //! Header, cookie, and HTML helpers shared by the request handlers.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use subtle::ConstantTimeEq;
 
 pub const SESSION_COOKIE: &str = "wsb_session";
 pub const LOGIN_PATH: &str = "/__wsb/login";
 pub const LOGOUT_PATH: &str = "/__wsb/logout";
+/// The shared-secret header a CDN edge stamps on requests (Cloudflare
+/// Transform Rule) to prove they came through the edge. Never forwarded.
+pub const EDGE_AUTH_HEADER: &str = "x-wsb-edge-auth";
 
 /// Every `SESSION_COOKIE` token in the Cookie header(s), in order. Works on
 /// raw bytes like `strip_session_cookie` so a non-UTF-8 sibling cookie can
@@ -66,9 +71,8 @@ pub(crate) fn strip_session_cookie(headers: &mut HeaderMap) {
     }
 }
 
-/// Percent-decode one path segment once; invalid escapes are left literal.
-fn percent_decode(seg: &str) -> Vec<u8> {
-    let b = seg.as_bytes();
+/// Percent-decode bytes once; invalid escapes are left literal.
+fn percent_decode(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -86,14 +90,36 @@ fn percent_decode(seg: &str) -> Vec<u8> {
     out
 }
 
-/// True if any `/`- or `\`-separated segment of `path` — percent-decoded
-/// once and ASCII-lowercased — is `__wsb`. The reserved namespace is matched
-/// broadly (case, encoding, separators, doubled slashes, dot segments)
-/// because the untrusted upstream may normalize a path differently before
-/// routing on it.
+/// True if any `/`- or `\`-separated segment of `path` — after repeated
+/// percent-decoding and ASCII-lowercasing — is `__wsb`. The raw path is
+/// checked first, then each round percent-decodes the whole byte string
+/// once (so `%2f`/`%5c` become separators in later rounds) until a round
+/// changes nothing, up to 4 decode rounds; if the 4th still changes the
+/// bytes the path is treated as reserved (fail closed). The reserved
+/// namespace is matched broadly (case, encoding, separators, doubled
+/// slashes, dot segments, repeated decoding) because the untrusted
+/// upstream may normalize or decode a path more than once before routing
+/// on it.
 pub(crate) fn is_reserved_path(path: &str) -> bool {
-    path.split(['/', '\\'])
-        .any(|seg| percent_decode(seg).eq_ignore_ascii_case(b"__wsb"))
+    let mut cur: Vec<u8> = path.as_bytes().to_vec();
+    for round in 0..4 {
+        if cur
+            .split(|c| *c == b'/' || *c == b'\\')
+            .any(|seg| seg.eq_ignore_ascii_case(b"__wsb"))
+        {
+            return true;
+        }
+        let next = percent_decode(&cur);
+        if next == cur {
+            return false;
+        }
+        if round == 3 {
+            // A 4th decode still changed the bytes: fail closed.
+            return true;
+        }
+        cur = next;
+    }
+    false
 }
 
 /// Sanitize a `next` redirect target; falls back to `/`.
@@ -298,15 +324,42 @@ pub(crate) fn clear_cookie_header(secure: bool) -> String {
     s
 }
 
-/// The client IP: `CF-Connecting-IP` when the TCP peer is loopback (the
-/// header is only trustworthy from a local reverse proxy such as
-/// cloudflared) and it parses, else the TCP peer. More than one
+/// Whether `CF-Connecting-IP` may be believed for this request. With an
+/// edge secret configured, exactly one `x-wsb-edge-auth` header whose
+/// value matches the secret (constant-time compare; the peer address no
+/// longer matters, so a non-loopback cloudflared works). Without a
+/// secret: the peer is a loopback address — today's rule, which any local
+/// process satisfies.
+pub(crate) fn edge_trusted(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    edge_secret: Option<&str>,
+) -> bool {
+    match edge_secret {
+        Some(secret) => {
+            let mut values = headers.get_all(EDGE_AUTH_HEADER).iter();
+            match (values.next(), values.next()) {
+                (Some(v), None) => v.as_bytes().ct_eq(secret.as_bytes()).into(),
+                _ => false,
+            }
+        }
+        None => peer.is_some_and(|p| p.ip().to_canonical().is_loopback()),
+    }
+}
+
+/// The client IP: `CF-Connecting-IP` when the request passes `edge_trusted`
+/// (a matching edge secret, or — without one — a loopback peer such as a
+/// local cloudflared) and it parses, else the TCP peer. More than one
 /// `CF-Connecting-IP` value is ambiguous and fails closed to the peer.
 /// The parsed IP is canonicalized so an IPv4-mapped IPv6 header folds to
 /// plain IPv4 everywhere the address is used.
-fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<std::net::IpAddr> {
+fn client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    edge_secret: Option<&str>,
+) -> Option<std::net::IpAddr> {
     let peer_ip = peer.map(|a| a.ip().to_canonical());
-    if peer_ip.is_some_and(|ip| ip.is_loopback()) {
+    if edge_trusted(headers, peer, edge_secret) {
         let mut values = headers.get_all("CF-Connecting-IP").iter();
         if let Some(v) = values.next()
             && values.next().is_none()
@@ -319,18 +372,26 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<std::net::
     peer_ip
 }
 
-pub(crate) fn client_key(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    client_ip(headers, peer)
+pub(crate) fn client_key(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    edge_secret: Option<&str>,
+) -> String {
+    client_ip(headers, peer, edge_secret)
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// The rate-limit key for a request: the same IP source as `client_key`
-/// (`CF-Connecting-IP` only from loopback peers; canonicalized, so an
+/// (`CF-Connecting-IP` only under `edge_trusted`; canonicalized, so an
 /// IPv4-mapped IPv6 address is a plain IPv4 key), except IPv6 addresses
 /// share one key per /64 network.
-pub(crate) fn rate_limit_key(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    match client_ip(headers, peer).map(|i| i.to_canonical()) {
+pub(crate) fn rate_limit_key(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    edge_secret: Option<&str>,
+) -> String {
+    match client_ip(headers, peer, edge_secret).map(|i| i.to_canonical()) {
         Some(std::net::IpAddr::V4(v4)) => v4.to_string(),
         Some(std::net::IpAddr::V6(v6)) => {
             let mut segs = v6.segments();
@@ -454,6 +515,7 @@ pub(crate) fn strip_forwarding_headers(headers: &mut HeaderMap) {
         "front-end-https",
         "x-host",
         "x-original-host",
+        EDGE_AUTH_HEADER,
     ];
     let names: Vec<header::HeaderName> = headers
         .keys()
@@ -498,7 +560,11 @@ pub(crate) fn valid_host(headers: &HeaderMap, uri: &Uri) -> bool {
         (Some(c), _) => Some(&host[c + 1..]),
         (None, _) => None,
     };
-    if raw_port.is_some_and(|p| p.parse::<u16>().is_err()) {
+    // "+80" would parse as u16 but is not a port a server can listen on;
+    // only bare digits are accepted.
+    if raw_port.is_some_and(|p| {
+        p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()
+    }) {
         return false;
     }
     if let Some(a) = uri.authority()
@@ -507,6 +573,49 @@ pub(crate) fn valid_host(headers: &HeaderMap, uri: &Uri) -> bool {
         return false;
     }
     true
+}
+
+/// Rate-limits repeated stderr lines: the first message prints, then at
+/// most one per interval, reporting how many similar ones were suppressed.
+pub(crate) struct LogThrottle {
+    interval: Duration,
+    state: Mutex<(Option<Instant>, u64)>,
+}
+
+impl LogThrottle {
+    pub(crate) const fn new(interval: Duration) -> Self {
+        LogThrottle {
+            interval,
+            state: Mutex::new((None, 0)),
+        }
+    }
+
+    /// The line to print at `now`, or None if this call is suppressed. A
+    /// line printed after a suppressed burst reports the count.
+    fn line_at(&self, now: Instant, msg: &str) -> Option<String> {
+        let mut state = self.state.lock().unwrap();
+        let (last, suppressed) = &mut *state;
+        if let Some(t) = last
+            && now.duration_since(*t) < self.interval
+        {
+            *suppressed += 1;
+            return None;
+        }
+        let n = std::mem::take(suppressed);
+        *last = Some(now);
+        Some(if n > 0 {
+            format!("{msg} ({n} similar messages suppressed)")
+        } else {
+            msg.to_string()
+        })
+    }
+
+    /// Print `msg` to stderr, throttled.
+    pub(crate) fn log(&self, msg: &str) {
+        if let Some(line) = self.line_at(Instant::now(), msg) {
+            eprintln!("{line}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -787,12 +896,12 @@ mod tests {
         let peer = "127.0.0.1:1234".parse().unwrap();
         let mut h = HeaderMap::new();
         h.insert("cf-connecting-ip", HeaderValue::from_static("not an ip"));
-        assert_eq!(client_key(&h, Some(peer)), "127.0.0.1");
+        assert_eq!(client_key(&h, Some(peer), None), "127.0.0.1");
         h.insert(
             "cf-connecting-ip",
             HeaderValue::from_static(" 203.0.113.5 "),
         );
-        assert_eq!(client_key(&h, Some(peer)), "203.0.113.5");
+        assert_eq!(client_key(&h, Some(peer), None), "203.0.113.5");
     }
 
     #[test]
@@ -800,16 +909,16 @@ mod tests {
         let h = HeaderMap::new();
         // IPv4 stays exact; IPv6 collapses to its /64 network.
         let v4: SocketAddr = "203.0.113.5:1234".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(v4)), "203.0.113.5");
+        assert_eq!(rate_limit_key(&h, Some(v4), None), "203.0.113.5");
         let v6a: SocketAddr = "[2001:db8:1:2::aaaa]:1".parse().unwrap();
         let v6b: SocketAddr = "[2001:db8:1:2::bbbb]:2".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(v6a)), "2001:db8:1:2::/64");
-        assert_eq!(rate_limit_key(&h, Some(v6b)), "2001:db8:1:2::/64");
+        assert_eq!(rate_limit_key(&h, Some(v6a), None), "2001:db8:1:2::/64");
+        assert_eq!(rate_limit_key(&h, Some(v6b), None), "2001:db8:1:2::/64");
         let v6c: SocketAddr = "[2001:db8:1:3::1]:1".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(v6c)), "2001:db8:1:3::/64");
+        assert_eq!(rate_limit_key(&h, Some(v6c), None), "2001:db8:1:3::/64");
         // IPv4-mapped IPv6 is a plain IPv4 key.
         let mapped: SocketAddr = "[::ffff:203.0.113.5]:80".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(mapped)), "203.0.113.5");
+        assert_eq!(rate_limit_key(&h, Some(mapped), None), "203.0.113.5");
         // CF-Connecting-IP is used when present, canonicalized too —
         // but only from a loopback peer.
         let loopback: SocketAddr = "127.0.0.1:1234".parse().unwrap();
@@ -818,13 +927,16 @@ mod tests {
             "cf-connecting-ip",
             HeaderValue::from_static("::ffff:203.0.113.5"),
         );
-        assert_eq!(rate_limit_key(&h, Some(loopback)), "203.0.113.5");
+        assert_eq!(rate_limit_key(&h, Some(loopback), None), "203.0.113.5");
         h.insert(
             "cf-connecting-ip",
             HeaderValue::from_static("2001:0DB8:0001:0002::99"),
         );
-        assert_eq!(rate_limit_key(&h, Some(loopback)), "2001:db8:1:2::/64");
-        assert_eq!(rate_limit_key(&HeaderMap::new(), None), "unknown");
+        assert_eq!(
+            rate_limit_key(&h, Some(loopback), None),
+            "2001:db8:1:2::/64"
+        );
+        assert_eq!(rate_limit_key(&HeaderMap::new(), None, None), "unknown");
     }
 
     #[test]
@@ -833,21 +945,21 @@ mod tests {
         h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.7"));
         // A non-loopback peer cannot set the header: its own IP is used.
         let public: SocketAddr = "9.9.9.9:1234".parse().unwrap();
-        assert_eq!(client_key(&h, Some(public)), "9.9.9.9");
-        assert_eq!(rate_limit_key(&h, Some(public)), "9.9.9.9");
+        assert_eq!(client_key(&h, Some(public), None), "9.9.9.9");
+        assert_eq!(rate_limit_key(&h, Some(public), None), "9.9.9.9");
         // Loopback peers (v4, v6, v4-mapped-v6) trust the header.
         let v4loop: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-        assert_eq!(client_key(&h, Some(v4loop)), "203.0.113.7");
+        assert_eq!(client_key(&h, Some(v4loop), None), "203.0.113.7");
         let v6loop: SocketAddr = "[::1]:1234".parse().unwrap();
-        assert_eq!(client_key(&h, Some(v6loop)), "203.0.113.7");
+        assert_eq!(client_key(&h, Some(v6loop), None), "203.0.113.7");
         let mapped: SocketAddr = "[::ffff:127.0.0.1]:1234".parse().unwrap();
-        assert_eq!(client_key(&h, Some(mapped)), "203.0.113.7");
+        assert_eq!(client_key(&h, Some(mapped), None), "203.0.113.7");
         // A public IPv6 peer is rate-limited by its own /64, not the header.
         let v6: SocketAddr = "[2001:db8::5]:1234".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(v6)), "2001:db8::/64");
+        assert_eq!(rate_limit_key(&h, Some(v6), None), "2001:db8::/64");
         // No peer at all: no header trust, so the key is "unknown".
-        assert_eq!(client_key(&h, None), "unknown");
-        assert_eq!(rate_limit_key(&h, None), "unknown");
+        assert_eq!(client_key(&h, None, None), "unknown");
+        assert_eq!(rate_limit_key(&h, None, None), "unknown");
     }
 
     #[test]
@@ -869,6 +981,7 @@ mod tests {
             ("x-original-host", "example.com"),
             ("front-end-https", "on"),
             ("x-envoy-external-address", "1.2.3.4"),
+            ("x-wsb-edge-auth", "s3cr3t"),
         ] {
             h.insert(k, HeaderValue::from_static(v));
         }
@@ -892,8 +1005,8 @@ mod tests {
         h.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.1"));
         h.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.2"));
         // Two values are ambiguous: the peer wins rather than the first.
-        assert_eq!(client_key(&h, Some(peer)), "127.0.0.1");
-        assert_eq!(rate_limit_key(&h, Some(peer)), "127.0.0.1");
+        assert_eq!(client_key(&h, Some(peer), None), "127.0.0.1");
+        assert_eq!(rate_limit_key(&h, Some(peer), None), "127.0.0.1");
     }
 
     #[test]
@@ -905,7 +1018,61 @@ mod tests {
             "cf-connecting-ip",
             HeaderValue::from_static("::ffff:203.0.113.7"),
         );
-        assert_eq!(client_key(&h, Some(peer)), "203.0.113.7");
+        assert_eq!(client_key(&h, Some(peer), None), "203.0.113.7");
+    }
+
+    #[test]
+    fn edge_trusted_cases() {
+        let s = "s".repeat(40);
+        let secret = Some(s.as_str());
+        let loopback: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let public: SocketAddr = "9.9.9.9:1234".parse().unwrap();
+        let mut h = HeaderMap::new();
+        // No header: false either way.
+        assert!(!edge_trusted(&h, Some(loopback), secret));
+        assert!(!edge_trusted(&h, Some(public), secret));
+        // Correct header: true — the peer address no longer matters, so a
+        // non-loopback cloudflared (Docker, another host) works.
+        h.insert(
+            EDGE_AUTH_HEADER,
+            HeaderValue::from_str(&"s".repeat(40)).unwrap(),
+        );
+        assert!(edge_trusted(&h, Some(public), secret));
+        assert!(edge_trusted(&h, None, secret));
+        // Wrong value: false.
+        h.insert(EDGE_AUTH_HEADER, HeaderValue::from_static("wrong"));
+        assert!(!edge_trusted(&h, Some(loopback), secret));
+        // Duplicated value (even two correct ones): ambiguous, false.
+        h.remove(EDGE_AUTH_HEADER);
+        let v = HeaderValue::from_str(&"s".repeat(40)).unwrap();
+        h.append(EDGE_AUTH_HEADER, v.clone());
+        h.append(EDGE_AUTH_HEADER, v);
+        assert!(!edge_trusted(&h, Some(loopback), secret));
+        // Without a secret the loopback rule applies (and the edge header
+        // is irrelevant).
+        let mut h = HeaderMap::new();
+        h.insert(EDGE_AUTH_HEADER, HeaderValue::from_static("anything"));
+        assert!(edge_trusted(&h, Some(loopback), None));
+        assert!(!edge_trusted(&h, Some(public), None));
+        assert!(!edge_trusted(&h, None, None));
+    }
+
+    #[test]
+    fn client_key_with_edge_secret() {
+        let s = "s".repeat(40);
+        let secret = Some(s.as_str());
+        let public: SocketAddr = "9.9.9.9:1234".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(EDGE_AUTH_HEADER, HeaderValue::from_str(&s).unwrap());
+        // A trusted non-loopback peer's CF-Connecting-IP is believed.
+        h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.7"));
+        assert_eq!(client_key(&h, Some(public), secret), "203.0.113.7");
+        assert_eq!(rate_limit_key(&h, Some(public), secret), "203.0.113.7");
+        // No peer at all still trusts the header under a matching secret.
+        assert_eq!(client_key(&h, None, secret), "203.0.113.7");
+        // Without the edge header the peer is used.
+        h.remove(EDGE_AUTH_HEADER);
+        assert_eq!(client_key(&h, Some(public), secret), "9.9.9.9");
     }
 
     #[test]
@@ -921,10 +1088,33 @@ mod tests {
             "/a/../__wsb/login",
             "/a/__wsb",
             "/a\\__wsb",
+            // Encoded separators (rounds of decoding): %2f, %5c.
+            "/x%2f__wsb/login",
+            "/x%2F__wsb",
+            "/x%5c__wsb",
+            "/x%5C__wsb",
+            // Double- and triple-encoded: %25 decodes to %.
+            "/%255f%255fwsb/x",
+            "/x%252f__wsb",
+            "/%25255f%25255fwsb",
+            // A segment ending in an escape still decodes (i + 2 < len).
+            "/x/%5f%5fwsb",
+            "/__wsb%2f",
+            // Needs a 5th decode round: fail closed.
+            "/%2525255f%2525255fwsb",
         ] {
             assert!(is_reserved_path(p), "{p}");
         }
-        for p in ["/__wsbx", "/x__wsb", "/a/b", "/", "/x"] {
+        for p in [
+            "/__wsbx",
+            "/x__wsb",
+            "/a/b",
+            "/",
+            "/x",
+            "/a%2fb",
+            "/__wsbx%2f",
+            "/x%2f__wsbx",
+        ] {
             assert!(!is_reserved_path(p), "{p}");
         }
     }
@@ -940,6 +1130,7 @@ mod tests {
         for ok in [
             "example.com",
             "example.com:8080",
+            "example.com:080",
             "127.0.0.1:8080",
             "[::1]:8080",
             "[2001:db8::1]",
@@ -954,7 +1145,15 @@ mod tests {
         let mut two_diff = host(b"example.com");
         two_diff.append(header::HOST, HeaderValue::from_static("other.com"));
         assert!(!valid_host(&two_diff, &uri));
-        for bad in ["", "user@example.com", "example.com:abc", "example.com:"] {
+        for bad in [
+            "",
+            "user@example.com",
+            "example.com:abc",
+            "example.com:",
+            "example.com:+80",
+            "example.com:-1",
+            "[::1]:+80",
+        ] {
             assert!(!valid_host(&host(bad.as_bytes()), &uri), "{bad}");
         }
         assert!(
@@ -966,5 +1165,25 @@ mod tests {
         assert!(!valid_host(&host(b"example.com"), &abs));
         let abs: Uri = "http://Example.COM:8080/x".parse().unwrap();
         assert!(valid_host(&host(b"example.com:8080"), &abs));
+    }
+
+    #[test]
+    fn log_throttle_windows() {
+        let t = LogThrottle::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+        assert_eq!(t.line_at(t0, "boom"), Some("boom".to_string()));
+        // A burst inside the window is suppressed and counted.
+        assert_eq!(t.line_at(t0 + Duration::from_secs(1), "boom"), None);
+        assert_eq!(t.line_at(t0 + Duration::from_secs(2), "boom"), None);
+        assert_eq!(
+            t.line_at(t0 + Duration::from_secs(10), "boom"),
+            Some("boom (2 similar messages suppressed)".to_string())
+        );
+        // The count resets after a printed line.
+        assert_eq!(t.line_at(t0 + Duration::from_secs(11), "boom"), None);
+        assert_eq!(
+            t.line_at(t0 + Duration::from_secs(21), "boom"),
+            Some("boom (1 similar messages suppressed)".to_string())
+        );
     }
 }

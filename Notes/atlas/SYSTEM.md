@@ -2,7 +2,7 @@
 
 _**This file is the living source of truth for the design.** The interactive atlas (`atlas.html`) is built from the same data; edit this file and rebuild, never the outputs._
 
-_Question status: **0 open · 23 resolved**._
+_Question status: **0 open · 24 resolved**._
 
 ## One paragraph
 
@@ -17,11 +17,11 @@ web-safe-block is a small Rust program that parks itself in front of a web serve
 | Phrase storage | Per-user salted Argon2id (12 MiB, t=3, p=1, 32-byte out) of the normalized phrase, looked up by user name — unknown names still cost one hash against a dummy salt; ≥20 chars + digit + punctuation enforced at add time | [0001](./adr/0001-phrase-is-the-credential.md) |
 | Sessions | Write-through to a sessions table in users.db (SHA-256 of the token only), in-memory map as cache, 3/user and 10k total with earliest-created evicted; the db write lands before the map mutates; reload at startup and on the 60s purge tick picks up remove-user | [0006](./adr/0006-sessions-persisted.md) |
 | Hash work | Argon2 runs are serialized through hash_slot on the blocking pool — at most one ~12 MiB hash at a time | — |
-| Client IP | CF-Connecting-IP is trusted only from a loopback peer (cloudflared on the same box) and when it parses as an IP; any other peer is keyed on its own address. Duplicate CF-Connecting-IP values fail closed to the peer; IPv6 values are canonicalized. serve warns if listen_addr is not loopback | [0003](./adr/0003-trusted-edge-header.md) |
+| Client IP | CF-Connecting-IP is trusted only when the request carries one matching x-wsb-edge-auth (edge_secret set — a Transform-Rule-stamped shared secret; the peer no longer matters) or, with edge_secret = "", when the TCP peer is loopback — a trust any local process can claim. Duplicate CF-Connecting-IP values fail closed to the peer; IPv6 values are canonicalized. serve warns while edge_secret is empty | [0003](./adr/0003-trusted-edge-header.md) |
 | Config | Every setting required; unknown keys rejected; relative users_db resolves against the config file; session_ttl_secs bounded to 1s–10y | [0004](./adr/0004-strict-config.md) |
-| Monitor | One loopback or unix-socket (0600) JSON-lines client at a time; queue bounded by count and ~4 MiB, oldest overwritten | [0005](./adr/0005-one-monitor.md) |
+| Monitor | One JSON-lines client at a time; TCP requires a pass phrase (argon2id hash in monitor-passphrase next to the config), unix socket (0600) enforces it if present; queue bounded by count and ~4 MiB, oldest overwritten | [0005](./adr/0005-one-monitor.md) |
 | Upstream | http:// (no path) or unix:/absolute/path socket — the protected app stays on the same machine | — |
-| Reserved paths | any path segment that percent-decodes to __wsb (any case, any position) is never forwarded; cross-site POSTs to /__wsb/ endpoints are rejected | — |
+| Reserved paths | any path segment that percent-decodes to __wsb (any case, any position) is never forwarded — decoding repeats on the whole path (up to 4 rounds, encoded %2f/%5c separators count; deeper nesting fails closed as reserved); cross-site POSTs to /__wsb/ endpoints are rejected | — |
 | Crawlers | /robots.txt is answered by the gate with Disallow: / for every agent and never forwarded | — |
 | Shared caches | Upstream Cache-Control is rewritten to private (public/s-maxage/proxy-revalidate and CDN override headers dropped) — a shared cache must never serve a gated page | — |
 | Protocol upgrades | An Upgrade header gets 501 after the session check — never proxied (a real WS relay is still a ghost) | — |
@@ -48,7 +48,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 4. **Through to the app** — Once you're known, the gate rewrites and forwards — the app never sees the login dance. _(adds F, UP)_
 5. **Slowing down guessing** — Wrong phrase? Ten tries per quarter-hour per client — and each miss costs a second. _(adds R)_
 6. **Watching the door** — Every request leaves a one-line trace on a loopback port. _(adds EQ, MO)_
-7. **Running it** — Five commands: write-config, add-user, remove-user, list-users, serve. _(adds OP, C)_
+7. **Running it** — Six commands: write-config, add-user, remove-user, list-users, set-monitor-passphrase, serve. _(adds OP, C)_
 8. **Not switched on** — Designed for, not built. _(adds WS)_
 9. **The whole system** — Everything at once, for free exploration.
 
@@ -76,7 +76,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **What it does.** TLS is not web-safe-block's job. A tunnel or reverse proxy holds the certificate and forwards plain http to the public port, stamping the real client IP in a header.
 
-**How it's built.** Forwards to `listen_addr` (default `127.0.0.1:8080`) and sets `CF-Connecting-IP`, which the gate trusts **only when the TCP peer is loopback** — i.e. cloudflared on the same machine — and the value parses as an IP; from any other peer the header is ignored and the peer address is used for client IP, rate limiting, and event logs.
+**How it's built.** Forwards to `listen_addr` (default `127.0.0.1:8080`) and sets `CF-Connecting-IP`, plus — when `edge_secret` is configured — a Request Header Transform Rule stamps `X-WSB-Edge-Auth: <secret>` (a "set" rule overwrites any client-sent value). The gate trusts the CF header **only when one matching edge-auth header arrives** — any other request gets 403 — or, with an empty `edge_secret`, only when the TCP peer is loopback; the value must also parse as an IP. The client IP feeds rate limiting, event logs and the stamped X-Forwarded-For.
 
 **Steps in execution.**
 
@@ -86,7 +86,8 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **Questions.**
 
-- ~~**Q-T1** If listen_addr is ever exposed directly, CF-Connecting-IP becomes attacker-controlled — should the gate only honor it from the tunnel's peer address?~~ ✓ Yes, option A: the header is honored only from a loopback peer (127.0.0.0/8, ::1, IPv4-mapped loopback), with no new config setting; other peers are keyed on their own address, and serve warns at startup when listen_addr is not loopback. cloudflared must run on the same machine (2026-11-21).
+- ~~**Q-T1** If listen_addr is ever exposed directly, CF-Connecting-IP becomes attacker-controlled — should the gate only honor it from the tunnel's peer address?~~ ✓ Yes, option A: the header is honored only from a loopback peer (127.0.0.0/8, ::1, IPv4-mapped loopback), with no new config setting; other peers are keyed on their own address, and serve warns at startup when listen_addr is not loopback (2026-11-21).
+- ~~**Q-T2** Loopback trust still lets any local process — including the protected app — forge CF-Connecting-IP and reset its rate-limit budget. How is that closed?~~ ✓ edge_secret (2026-11-29): the edge stamps a shared-secret header via a Transform Rule and the gate requires one matching value on every request — else 403 forbidden — before trusting CF-Connecting-IP; loopback is no longer the check and a remote/Docker cloudflared works. Empty keeps the old loopback rule, with a startup warning (2026-11-29).
 
 ### The gate
 
@@ -96,7 +97,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **What it does.** One port answers every request the internet sends. Without a valid session you get the phrase form and nothing else; with one, your request is handed to the forwarder — unless it asks for a protocol upgrade, which earns a 501. A tiny /__wsb/ namespace carries login, logout, and nothing else.
 
-**How it's built.** `axum` router in `src/app.rs`: `GET|POST /__wsb/login` (GET just 303s to /; POST bodies capped at 4 KiB), `GET|POST /__wsb/logout` live in `src/auth.rs`, and `GET /robots.txt` — the gate's own **Disallow: /** for every agent, never forwarded, kind `robots` — live in `src/app.rs`, fallback `proxy_or_login` in `src/proxy.rs`. Every request first passes `validate_host` — exactly one well-formed `Host` header, matching an absolute-form URI if there is one — or gets **400**. Any path with a segment that decodes to `__wsb` (any case, percent-encoded, any position) is a 404 **reserved**. The root login page — a `front_page_message` paragraph above the form — is **rendered once at startup** (`AppState.root_page`); other paths render per request. The login form carries a sanitized `next` so a successful login returns you to what you asked for. Cross-site POSTs are refused via `Sec-Fetch-Site` (`same-origin`/`none` pass), then an `Origin` that must match Host — https when cookies are Secure. A POST with neither header is refused too. Phrase checks run on the blocking pool, **one Argon2 hash at a time** (`hash_slot`), and at most **32 logins may queue** for it — extras get 503, kind `login_busy`. Authenticated requests with an `Upgrade` header get **501**, kind `upgrade`. Every request exits through `record_event` middleware; gate pages are `no-store` and frame-denied.
+**How it's built.** `axum` router in `src/app.rs`: `GET|POST /__wsb/login` (GET just 303s to /; POST bodies capped at 4 KiB), `GET|POST /__wsb/logout` live in `src/auth.rs`, and `GET /robots.txt` — the gate's own **Disallow: /** for every agent, never forwarded, kind `robots` — live in `src/app.rs`, fallback `proxy_or_login` in `src/proxy.rs`. Every request first passes `validate_host` — exactly one well-formed `Host` header, matching an absolute-form URI if there is one — or gets **400**. Any path with a segment that decodes to `__wsb` (any case, percent-encoded — including `%2f`/`%5c` separators revealed by repeated decoding, up to 4 rounds, deeper fails closed — any position) is a 404 **reserved**. The root login page — a `front_page_message` paragraph above the form — is **rendered once at startup** (`AppState.root_page`); other paths render per request. The login form carries a sanitized `next` so a successful login returns you to what you asked for. Cross-site POSTs are refused via `Sec-Fetch-Site` (`same-origin`/`none` pass), then an `Origin` that must match Host — https when cookies are Secure. A POST with neither header is refused too. Phrase checks run on the blocking pool, **one Argon2 hash at a time** (`hash_slot`), and at most **32 logins may queue** for it — extras get 503, kind `login_busy`. Authenticated requests with an `Upgrade` header get **501**, kind `upgrade`. Every request exits through `record_event` middleware; gate pages are `no-store` and frame-denied.
 
 **Steps in execution.**
 
@@ -138,7 +139,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **What it does.** The brute-force brake. Every failed login is written down against the client's IP; after ten in fifteen minutes the answer is "too many attempts" until the window slides past.
 
-**How it's built.** `HashMap<ip, Vec<Instant>>`, keyed by client IP — **IPv6 clients count per /64** network, and an IPv4-mapped IPv6 address folds to plain IPv4. **One attempt is reserved under a single lock** before the database lookup, refunded on a db error and on success — a success only undoes its own reservation, so failures against other names keep counting. Over the limit the answer is **429** with the login page. Ledger bounded to 10,000 keys — when full, the key with the fewest in-window stamps (then oldest last failure) is evicted, so a throttled key keeps its budget. A wrong answer also waits 1s before responding.
+**How it's built.** `HashMap<ip, Vec<Instant>>`, keyed by client IP — **IPv6 clients count per /64** network, and an IPv4-mapped IPv6 address folds to plain IPv4. **One attempt is reserved under a single lock** before the database lookup, refunded on a db error and on success — a success only undoes its own reservation, so failures against other names keep counting. Over the limit the answer is **429** with the login page. A second budget, `GlobalBudget`, caps failures at **100 per 15 minutes across all clients** — once spent, every new login gets 429 (`login_throttled`) until the window drains, so forged client IPs cannot multiply the guess count (an attacker can block new logins for everyone but not exceed ~9,600 guesses/day). The exact-instant refund applies here too. Ledger bounded to 10,000 keys — when full, the key with the fewest in-window stamps (then oldest last failure) is evicted, so a throttled key keeps its budget. A wrong answer also waits 1s before responding.
 
 **Steps in execution.**
 
@@ -158,7 +159,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **What it does.** The list of people allowed in. It stores each user name, a random salt, the Argon2id hash of their normalized phrase, and an admin flag — not the phrase itself. The gate asks it "does this name + phrase verify?" on every login.
 
-**How it's built.** `users.db`: `UserStore` opens it read-write for `serve` (it also writes the `sessions` table there — which carries a `created` stamp and cascades on user delete) and `list-users`; `add-user` creates and writes it — it reads all of stdin and hashes every phrase **before** opening one immediate transaction, so a running serve is never stalled, `remove-user NAME` deletes the user and their sessions in one transaction. It runs in **WAL mode** — users.db-wal/-shm are part of the database — for Litestream backups, with a 5s busy timeout. A db that predates the schema (users without `salt`, sessions without `created`) is **refused, not migrated**; new files are created mode 0600 and an over-exposed one earns a warning. Phrases are **normalized — whitespace stripped, lower-cased** — then hashed with **Argon2id (12 MiB, t=3, p=1, 32-byte out) under a per-user salt**, serialized so at most one hash runs at a time. Names are 1–64 printable ASCII, UNIQUE, and matched case-insensitively; a lookup for an unknown name still hashes against a dummy salt so timing does not reveal it. Names containing "admin" set the flag; new phrases need ≥20 non-whitespace chars, a digit, and punctuation.
+**How it's built.** `users.db`: `UserStore` opens it read-write for `serve` (it also writes the `sessions` table there — which carries a `created` stamp and cascades on user delete) and `list-users`; `add-user` creates and writes it — stdin lines are capped at 1024 bytes (over-long ones are discarded unread) and users are Argon2-hashed then inserted in **batches of 64**, one immediate transaction each, so no write lock is held while hashing or reading stdin — a failure part-way reports how many were added, `remove-user NAME` deletes the user and their sessions in one transaction. It runs in **WAL mode** — users.db-wal/-shm are part of the database — for Litestream backups, with a 5s busy timeout. A db that predates the schema (users without `salt`, sessions without `created`) is **refused, not migrated**, and so is one whose structure doesn't match: exact column sets (name, declared type, NOT NULL), `users.user_name` UNIQUE COLLATE NOCASE, `sessions.cookie_string` UNIQUE, and the `ON DELETE CASCADE` foreign key — checked via PRAGMAs before WAL conversion, so a rejected db never gains -wal/-shm; new files are created mode 0600 and an over-exposed one earns a warning. Phrases are **normalized — whitespace stripped, lower-cased** — then hashed with **Argon2id (12 MiB, t=3, p=1, 32-byte out) under a per-user salt**, serialized so at most one hash runs at a time. Names are 1–64 printable ASCII, UNIQUE, and matched case-insensitively; a lookup for an unknown name still hashes against a dummy salt so timing does not reveal it. Names containing "admin" set the flag; new phrases need ≥20 non-whitespace chars, a digit, and punctuation.
 
 **Steps in execution.**
 
@@ -172,7 +173,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 - ~~**Q-U1** There is no remove-user or phrase-rotation command — revoking someone means editing users.db by hand. Acceptable?~~ ✓ remove-user NAME deletes the row — and now their sessions too (2026-11). A running serve drops those sessions on its next 60s reload; phrase rotation is still add-then-remove.
 - ~~**Q-U2** The is_admin flag is stored and shown by list-users but serve never reads it for authorization — what should admins be able to do?~~ ✓ Nothing for now — the flag is kept and listed but grants no extra rights; serve treats admins like any user (2026-11-23).
 - ~~**Q-U3** Why not a per-user salt on the hash?~~ ✓ Done — the move to user name + phrase (commit c3f8099) gave a name to salt against: Argon2id with a random per-user salt replaced unsalted SHA-512 (ADR 0001 superseded).
-- ~~**Q-U4** add-user holds the WAL write lock across stdin reads and every Argon2 hash — a large batch stalls serve logins past the 5s busy timeout, and the deferred read-then-write can fail SQLITE_BUSY outright. Hash first, then insert in one immediate transaction?~~ ✓ Fixed — all lines are validated and hashed with no transaction open (concurrent writers proceed), then a single BEGIN IMMEDIATE inserts the batch with ON CONFLICT DO NOTHING (review-4 finding 2, fixed).
+- ~~**Q-U4** add-user holds the WAL write lock across stdin reads and every Argon2 hash — a large batch stalls serve logins past the 5s busy timeout, and the deferred read-then-write can fail SQLITE_BUSY outright. Hash first, then insert in one immediate transaction?~~ ✓ Fixed — lines are validated and hashed with no transaction open (concurrent writers proceed), then BEGIN IMMEDIATE inserts them with ON CONFLICT DO NOTHING (review-4 finding 2, fixed); since 2026-11-29 commits happen in batches of 64 lines and stdin lines are capped at 1024 bytes.
 
 ### Through to the app
 
@@ -182,7 +183,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **What it does.** Once you are known, this is the actual proxy. It points your request at the protected app, removes everything that could confuse or poison it — including the session cookie itself — and returns the app's answer.
 
-**How it's built.** `hyper-util` client in `forward()` (`src/proxy.rs`), connecting over TCP or the configured unix socket (same 10s connect timeout). Swaps scheme+authority for `upstream`; strips `wsb_session`, hop-by-hop headers (a client `Connection` header can't remove Host or Content-Length), and **all client-sent forwarding headers** — every `X-Forwarded-*` plus a denylist (Forwarded, X-Real-IP, CF-Connecting-IP and the other CF client-IP headers, True-Client-IP, X-Client-IP, X-Cluster-Client-IP, Fastly-Client-IP, X-Original-Forwarded-For, Client-IP, X-Originating-IP, X-Remote-IP, X-Remote-Addr, X-Envoy-External-Address, X-URL-Scheme, Front-End-Https, X-Host, X-Original-Host) — CF-Connecting-IP is read for the client IP first but **never forwarded**; then stamps its own X-Forwarded-For (client IP), -Proto (https when cookies are Secure), -Host. 10s connect, 60s response-header deadline → 502/504, plus a 60s body-idle timeout (`IdleTimeoutBody`) that cuts off stalled streams. At most **256 requests** run upstream at once — extras get 503 — and the permit is held until the response body finishes — and a client that stops reading loses the connection (and the permit) after the 60s write-stall timeout in `src/server.rs`. Upstream Cache-Control is **rewritten to private** (public/s-maxage/proxy-revalidate and CDN override headers dropped) so a shared cache never serves a gated page; upstream Set-Cookie for wsb_session is dropped. Upgrade requests never reach here — the gate answers them 501.
+**How it's built.** `hyper-util` client in `forward()` (`src/proxy.rs`), connecting over TCP or the configured unix socket (same 10s connect timeout). Swaps scheme+authority for `upstream`; strips `wsb_session`, hop-by-hop headers (a client `Connection` header can't remove Host or Content-Length), and **all client-sent forwarding headers** — every `X-Forwarded-*` plus a denylist (Forwarded, X-Real-IP, CF-Connecting-IP and the other CF client-IP headers, True-Client-IP, X-Client-IP, X-Cluster-Client-IP, Fastly-Client-IP, X-Original-Forwarded-For, Client-IP, X-Originating-IP, X-Remote-IP, X-Remote-Addr, X-Envoy-External-Address, X-URL-Scheme, Front-End-Https, X-Host, X-Original-Host, X-WSB-Edge-Auth) — CF-Connecting-IP and the edge secret are read for the trust check first but **never forwarded**; then stamps its own X-Forwarded-For (client IP), -Proto (https when cookies are Secure), -Host. 10s connect, 60s response-header deadline → 502/504, plus a 60s body-idle timeout (`IdleTimeoutBody`) that cuts off stalled streams. An early upstream reply ends the rest of the upload: the response body holds a oneshot that, when dropped, makes `RequestBody` error out so hyper aborts the upload and closes that upstream connection. Trailers are **dropped in both directions** (a trailers frame always ends the stream). `Limits::upstream_exchange_max` (library-only, not a config key) adds a whole-exchange deadline — folded into the response-header wait (the smaller of the two applies) and enforced inside the response body. At most **256 requests** run upstream at once — extras get 503 — and the permit is held until the response body finishes — and a client that stops reading loses the connection (and the permit) after the 60s write-stall timeout in `src/server.rs`. Each upstream connection's read buffer is capped by `upstream_max_buf_size` (64 KiB, approximate — a single read can overshoot ~2×, so only a header block far over it reliably fails) — a response header block that doesn't fit earns the client a 502; worst-case buffer memory ≈ max_connections × upstream_max_buf_size (≈6.4 MiB default) plus up to 32 idle pooled connections per host. Upstream Cache-Control is **rewritten to private** (public/s-maxage/proxy-revalidate and CDN override headers dropped) so a shared cache never serves a gated page; upstream Set-Cookie for wsb_session is dropped. Upgrade requests never reach here — the gate answers them 501.
 
 **Steps in execution.**
 
@@ -223,7 +224,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **What it does.** You, on the machine itself: writing the config, adding users by piping lines, starting the server, and optionally tailing the monitor with netcat.
 
-**How it's built.** Everything is one binary: `web-safe-block write-config | add-user | remove-user | list-users | serve`, plus `-c path` for a non-default `config.toml`. Watching is `nc 127.0.0.1 8081`.
+**How it's built.** Everything is one binary: `web-safe-block write-config | add-user | remove-user | list-users | set-monitor-passphrase | serve`, plus `-c path` for a non-default `config.toml`. Watching is `nc 127.0.0.1 8081` plus the monitor pass phrase.
 
 **Steps in execution.**
 
@@ -231,15 +232,15 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 2. **Populate** — add-user reads "name pass phrase…" lines from stdin.
 3. **Maintain** — list-users shows names + admin flags; remove-user NAME deletes the user and their sessions.
 4. **Run** — serve binds the public port and the monitor port.
-5. **Watch** — nc to the monitor port for a live event stream.
+5. **Watch** — nc to the monitor port, answer auth_required with the pass phrase, get a live event stream.
 
 #### C · CLI & config
 
-**In one line.** Five commands and one strict config file.
+**In one line.** Six commands and one strict config file.
 
-**What it does.** The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; serve runs everything. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.
+**What it does.** The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; set-monitor-passphrase stores the monitor pass phrase; serve runs everything. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.
 
-**How it's built.** `src/main.rs` + `src/settings.rs`. Eleven settings, **all required, unknown keys denied**: users_db, listen_addr (a literal IP:port), upstream, front_page_message, session_ttl_secs (1s–10y), cookie_secure, monitor_addr (loopback, or unix:/path created 0600), monitor_queue_len (≥1), max_header_size (1024–max_buf_size), max_buf_size (≥8192), max_connections (≥1). Relative users_db resolves against the config file's directory.
+**How it's built.** `src/main.rs` + `src/settings.rs`. Thirteen settings, **all required, unknown keys denied**: users_db, listen_addr (a literal IP:port), edge_secret ("" = loopback trust; set = ≥32 printable chars, one matching X-WSB-Edge-Auth per request else 403, and CF-Connecting-IP trusted regardless of peer), upstream, front_page_message, session_ttl_secs (1s–10y), cookie_secure, monitor_addr (loopback, or unix:/path created 0600), monitor_queue_len (≥1), max_header_size (1024–max_buf_size), max_buf_size (≥8192), max_connections (≥1), upstream_max_buf_size (≥8192 — a response header block that doesn't fit is cut off with 502). Relative users_db resolves against the config file's directory, as does the fixed-name `monitor-passphrase` file (an argon2id:salt:hash line, written atomically 0600 — **a TCP monitor_addr refuses to start without it**; a unix socket enforces it only when present).
 
 **Steps in execution.**
 
@@ -247,7 +248,8 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 2. **add-user** — Per stdin line: first word = name, rest = phrase; weak or duplicate lines skipped; any skip fails the exit code.
 3. **remove-user NAME** — Deletes the row and its sessions in one transaction; errors if the name is not found.
 4. **list-users** — Print user_name + is_admin, sorted by name.
-5. **serve** — Load config + users.db (must exist, be current schema, and be non-empty), bind both ports.
+5. **set-monitor-passphrase** — Read one phrase line from stdin; write its argon2id hash to monitor-passphrase (0600, atomic rename).
+6. **serve** — Load config + users.db (must exist, be current schema, and be non-empty) + monitor pass phrase file; bind both ports.
 
 **Questions.**
 
@@ -259,7 +261,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **What it does.** Every request — page shown, login won or lost, request proxied — becomes one small record. The queue holds the most recent ones until a monitor comes to read them; when it fills, the oldest are overwritten.
 
-**How it's built.** `VecDeque<Event>` + `Condvar` in `src/monitor.rs`. Each event: `{seq, time, kind, status, ip, method, path, user?, user_agent?, truncated}` — the middleware caps fields (method 32 B, path 1 KiB — **the query is never recorded**, a trailing '?' only marks that one was present — UA 512 B) on char boundaries and sets `truncated`. The queue is bounded by count **and ~4 MiB of retained bytes**; overwrites of unsent events during a live connection are counted and later reported as **{"kind":"dropped"}**; events leave only after they are written to the client, at most 100 per write. Alongside the queue, **per-UTC-day security counters** (last 7 days, memory only) tally logins won/lost, unauthenticated non-root probes, rate-limited, login_busy, forbidden, reserved, other, login/logout errors — and events evicted while nobody is watching (`dropped_unseen`).
+**How it's built.** `VecDeque<Event>` + `Condvar` in `src/monitor.rs`. Each event: `{seq, time, kind, status, ip, method, path, user?, user_agent?, truncated}` — the middleware caps fields (method 32 B, path 1 KiB — **the query is never recorded**, a trailing '?' only marks that one was present — UA 512 B) on char boundaries and sets `truncated`. The queue is bounded by count **and ~4 MiB of retained bytes**; overwrites of unsent events during a live connection are counted and later reported as **{"kind":"dropped"}**; events leave only after they are written to the client, at most 100 per write. Alongside the queue, **per-UTC-day security counters** (last 7 days, memory only) tally logins won/lost, unauthenticated non-root probes, rate-limited, login_busy, forbidden, reserved, other, login/logout errors, monitor auth failures — and events evicted while nobody is watching (`dropped_unseen`).
 
 **Steps in execution.**
 
@@ -269,26 +271,28 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **Questions.**
 
-- ~~**Q-Q1** Events overwritten while no monitor is connected vanish silently — should that count be surfaced to the next monitor?~~ ✓ Yes — every eviction with no monitor attached is counted as dropped_unseen in in-memory per-UTC-day security counters (logins won/lost, unauthenticated non-root probes, rate-limited, login_busy, forbidden, reserved, other, login/logout errors); a new monitor first receives the last 7 days as daily_counts lines, and a connected monitor gets each day's final line at 00:00 UTC (2026-11-23).
+- ~~**Q-Q1** Events overwritten while no monitor is connected vanish silently — should that count be surfaced to the next monitor?~~ ✓ Yes — every eviction with no monitor attached is counted as dropped_unseen in in-memory per-UTC-day security counters (logins won/lost, unauthenticated non-root probes, rate-limited, globally throttled, login_busy, forbidden, reserved, other, login/logout errors, monitor auth failures); a new monitor first receives the last 7 days as daily_counts lines, and a connected monitor gets each day's final line at 00:00 UTC (2026-11-23).
 
 #### M · Monitor port
 
-**In one line.** One loopback TCP client at a time gets the live JSON-lines feed.
+**In one line.** One authenticated local client at a time gets the live JSON-lines feed.
 
-**What it does.** A peephole for the operator: connect with netcat and watch one JSON line per request scroll by. Only one watcher at a time; a second connection is told it is busy and hung up.
+**What it does.** A peephole for the operator: connect with netcat, answer auth_required with the monitor pass phrase, and watch one JSON line per request scroll by. Only one watcher at a time; a second authenticated connection is told it is busy and hung up.
 
-**How it's built.** Plain listener on `monitor_addr` (**loopback enforced in config**, or `unix:/absolute/path.sock` — bound inside a lock dir `.<name>` next to it (flock-held for the instance's life, so a second `serve` is refused before it can touch a live socket), chmod 0600, hard-linked into place no-clobber; a stale socket is replaced, a live one is refused, and a clean shutdown unlinks socket and lock dir) on its own OS thread; each client is served on a further thread, writes timing out at 30s and client input discarded. Second clients get `{"error":"another monitor is already connected"}` — **never the counters**. On connect the client first receives one `daily_counts` line per retained UTC day (up to 7, oldest first); while it stays connected, each day that ends at 00:00 UTC is pushed with `"final":true`. Once a client half-closes, a `heartbeat` line every 10s probes for gone-aways — a reset frees the slot.
+**How it's built.** Plain listener on `monitor_addr` (**loopback enforced in config**, or `unix:/absolute/path.sock` — bound inside a lock dir `.<name>` next to it (flock-held for the instance's life, so a second `serve` is refused before it can touch a live socket; a pre-existing one must be mode 0700 or the bind is refused), chmod 0600, hard-linked into place no-clobber; a stale socket is replaced after a **2s liveness probe** (a connect that must answer — a full backlog fails closed), a live one is refused, a group/other-writable parent directory earns a warning, and a clean shutdown unlinks socket and lock dir) on its own OS thread; each client is served on a further thread, writes timing out at 30s and client input discarded. When a pass phrase is configured (**required for TCP**, optional on a unix socket), the client first gets `{"kind":"auth_required"}` and must send the phrase on one line (≤1024 B, 15 s deadline) — only then does the slot check happen, so **an unauthenticated connection never holds the stream**; failures get a 1 s delay, `{"error":"authentication failed"}`, and the `monitor_auth_failed` daily counter, and at most 4 connections may sit in the auth step (`{"error":"too many pending monitor connections"}` beyond that). The Argon2 check shares the login `hash_slot` via `MonitorAuth` in `src/monitor_auth.rs`. Second clients get `{"error":"another monitor is already connected"}` — **never the counters**. On connect the client first receives one `daily_counts` line per retained UTC day (up to 7, oldest first); while it stays connected, each day that ends at 00:00 UTC is pushed with `"final":true`. Once a client half-closes, a `heartbeat` line every 10s probes for gone-aways — a reset frees the slot.
 
 **Steps in execution.**
 
-1. **Accept** — TCP or unix socket (created 0600 in its flock-held .<name> lock dir, hard-linked in); one slot: try_connect or send the busy error and close.
-2. **Report** — Write the retained days' daily_counts lines first.
-3. **Stream** — Wait for pending events; write JSON lines + dropped notices; a finished day's final counts go out at 00:00 UTC.
-4. **Probe** — After EOF on reads, heartbeat every 10s; a reset ends the connection.
+1. **Accept** — TCP or unix socket (created 0600 in its flock-held .<name> lock dir, hard-linked in); ≤4 pending-auth connections.
+2. **Auth** — Send auth_required; read one phrase line (≤1024 B, 15 s); verify under the shared Argon2 slot; wrong/late → 1 s delay + authentication failed + monitor_auth_failed.
+3. **Slot** — After a good phrase: try_connect or send the busy error and close.
+4. **Report** — Write the retained days' daily_counts lines first.
+5. **Stream** — Wait for pending events; write JSON lines + dropped notices; a finished day's final counts go out at 00:00 UTC.
+6. **Probe** — After EOF on reads, heartbeat every 10s; a reset ends the connection.
 
 **Questions.**
 
-- ~~**Q-M1** The monitor trusts loopback alone — any local process can watch the request stream. Is that fine, or should it take a token?~~ ✓ Yes, by file permissions rather than a token — monitor_addr = "unix:/absolute/path.sock" is created 0600, so only the gate's own user can watch or hold the slot; TCP loopback stays allowed. Run the protected app as a separate OS user (README) (2026-11-23).
+- ~~**Q-M1** The monitor trusts loopback alone — any local process can watch the request stream. Is that fine, or should it take a token?~~ ✓ Token now: TCP requires the monitor pass phrase (argon2id hash in monitor-passphrase next to the config; set-monitor-passphrase). A client answers auth_required before it may hold the slot — a local process can no longer read the stream or hold it; it can only occupy the ≤4 pending-auth slots (delay, not visibility). A unix socket (0600) stays the stronger option and enforces the phrase if the file exists (2026-11-29).
 
 ### Not switched on (designed for, not built)
 
@@ -364,7 +368,7 @@ Payload shapes are what the design implies, not measured traffic.
 
 | # | From → To | Packet | Representative payload |
 |---|---|---|---|
-| 1 | OP → MO | nc 127.0.0.1 8081 | `{"connect":"only monitor slot"}` |
+| 1 | OP → MO | nc + pass phrase | `{"auth":"auth_required → slot"}` |
 | 2 | BR → G | any request | `{"method":"POST","path":"/__wsb/login"}` |
 | 3 | G → EQ | push event | `{"kind":"login_succeeded","status":303,"ip":"203.0.113.9","user":"chris"}` |
 | 4 | EQ → MO | JSON line | `{"seq":4,"time":"2026-11-17T18:40:01Z"}` |
@@ -374,7 +378,8 @@ Payload shapes are what the design implies, not measured traffic.
 
 Reference by ID. ✓ resolved (with date) · otherwise open.
 
-- ~~**Q-T1**~~ (T) ✓ Yes, option A: the header is honored only from a loopback peer (127.0.0.0/8, ::1, IPv4-mapped loopback), with no new config setting; other peers are keyed on their own address, and serve warns at startup when listen_addr is not loopback. cloudflared must run on the same machine (2026-11-21).
+- ~~**Q-T1**~~ (T) ✓ Yes, option A: the header is honored only from a loopback peer (127.0.0.0/8, ::1, IPv4-mapped loopback), with no new config setting; other peers are keyed on their own address, and serve warns at startup when listen_addr is not loopback (2026-11-21).
+- ~~**Q-T2**~~ (T) ✓ edge_secret (2026-11-29): the edge stamps a shared-secret header via a Transform Rule and the gate requires one matching value on every request — else 403 forbidden — before trusting CF-Connecting-IP; loopback is no longer the check and a remote/Docker cloudflared works. Empty keeps the old loopback rule, with a startup warning (2026-11-29).
 - ~~**Q-G1**~~ (G) ✓ No — GET shows a confirm form; only POST destroys the session, and cross-site POSTs are rejected (review-1 finding 5, fixed).
 - ~~**Q-G2**~~ (G) ✓ No, option B: fail closed — a POST to /__wsb/login or /__wsb/logout with neither Sec-Fetch-Site nor Origin gets 403 forbidden; every supported browser sends Origin on POST, and scripted clients must add one of the headers (2026-11-21).
 - ~~**Q-G3**~~ (G) ✓ Fixed — owned hash_slot (and session_writes) guards now move inside the blocking closures, so a cancelled request cannot release them early; at most 32 logins may queue for the slot, extras get 503 login_busy (review-4 finding 1, fixed).
@@ -388,14 +393,14 @@ Reference by ID. ✓ resolved (with date) · otherwise open.
 - ~~**Q-U1**~~ (U) ✓ remove-user NAME deletes the row — and now their sessions too (2026-11). A running serve drops those sessions on its next 60s reload; phrase rotation is still add-then-remove.
 - ~~**Q-U2**~~ (U) ✓ Nothing for now — the flag is kept and listed but grants no extra rights; serve treats admins like any user (2026-11-23).
 - ~~**Q-U3**~~ (U) ✓ Done — the move to user name + phrase (commit c3f8099) gave a name to salt against: Argon2id with a random per-user salt replaced unsalted SHA-512 (ADR 0001 superseded).
-- ~~**Q-U4**~~ (U) ✓ Fixed — all lines are validated and hashed with no transaction open (concurrent writers proceed), then a single BEGIN IMMEDIATE inserts the batch with ON CONFLICT DO NOTHING (review-4 finding 2, fixed).
+- ~~**Q-U4**~~ (U) ✓ Fixed — lines are validated and hashed with no transaction open (concurrent writers proceed), then BEGIN IMMEDIATE inserts them with ON CONFLICT DO NOTHING (review-4 finding 2, fixed); since 2026-11-29 commits happen in batches of 64 lines and stdin lines are capped at 1024 bytes.
 - ~~**Q-F1**~~ (F) ✓ No — inbound forwarding headers are discarded and rebuilt from verified proxy metadata (review-1 finding 1, fixed).
 - ~~**Q-F2**~~ (F) ✓ Fixed — a 60s body-idle timeout (IdleTimeoutBody) ends stalled streams, and a 256-permit semaphore bounds concurrent upstream requests (commit f5285b2).
 - ~~**Q-F3**~~ (F) ✓ Fixed — a custom accept loop (src/server.rs) wraps each connection in StallTimeoutIo: a write stalled 60s fails the connection, plus a 30s header-read timeout; a stalled client frees its permit (review-4 finding 5, fixed).
 - ~~**Q-A1**~~ (A) ✓ Unix socket: yes — upstream = "unix:/absolute/path.sock" (2026-11-23); socket permissions keep other local processes out. https upstream: not supported; use a sidecar (stunnel/socat) if the app is off-host.
 - ~~**Q-C1**~~ (C) ✓ Fine — one strict config file, no env overrides or flags, stays the design (ADR 0004, 2026-11-23).
-- ~~**Q-Q1**~~ (Q) ✓ Yes — every eviction with no monitor attached is counted as dropped_unseen in in-memory per-UTC-day security counters (logins won/lost, unauthenticated non-root probes, rate-limited, login_busy, forbidden, reserved, other, login/logout errors); a new monitor first receives the last 7 days as daily_counts lines, and a connected monitor gets each day's final line at 00:00 UTC (2026-11-23).
-- ~~**Q-M1**~~ (M) ✓ Yes, by file permissions rather than a token — monitor_addr = "unix:/absolute/path.sock" is created 0600, so only the gate's own user can watch or hold the slot; TCP loopback stays allowed. Run the protected app as a separate OS user (README) (2026-11-23).
+- ~~**Q-Q1**~~ (Q) ✓ Yes — every eviction with no monitor attached is counted as dropped_unseen in in-memory per-UTC-day security counters (logins won/lost, unauthenticated non-root probes, rate-limited, globally throttled, login_busy, forbidden, reserved, other, login/logout errors, monitor auth failures); a new monitor first receives the last 7 days as daily_counts lines, and a connected monitor gets each day's final line at 00:00 UTC (2026-11-23).
+- ~~**Q-M1**~~ (M) ✓ Token now: TCP requires the monitor pass phrase (argon2id hash in monitor-passphrase next to the config; set-monitor-passphrase). A client answers auth_required before it may hold the slot — a local process can no longer read the stream or hold it; it can only occupy the ≤4 pending-auth slots (delay, not visibility). A unix socket (0600) stays the stronger option and enforces the phrase if the file exists (2026-11-29).
 - ~~**Q-W1**~~ (W) ✓ Yes — the gate answers 501 (kind upgrade) to authenticated Upgrade requests and forwards nothing (2026-11-17).
 
 ## What the platform gives vs what we own
@@ -421,6 +426,7 @@ web-safe-block/
     util.rs       cookie/header/HTML helpers
     users.rs      users.db schema, phrase normalize/hash, UserStore
     monitor.rs    EventQueue + monitor thread (JSON lines)
+    monitor_auth.rs monitor pass phrase file + verify
     settings.rs   config.toml: strict load + write_default
   tests/proxy.rs  end-to-end tests against a real upstream
   Notes/atlas/    this atlas

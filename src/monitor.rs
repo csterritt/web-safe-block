@@ -15,6 +15,7 @@ use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,14 +27,26 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::monitor_auth::MonitorAuth;
 #[cfg(unix)]
 use crate::upstream::unix_socket_path;
+use crate::util::LogThrottle;
 
 const IDLE_CHECK: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_WAIT: Duration = Duration::from_millis(100);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUSY_MESSAGE: &[u8] = b"{\"error\":\"another monitor is already connected\"}\n";
+const AUTH_REQUIRED_MESSAGE: &[u8] = b"{\"kind\":\"auth_required\"}\n";
+const AUTH_FAILED_MESSAGE: &[u8] = b"{\"error\":\"authentication failed\"}\n";
+const TOO_MANY_PENDING_MESSAGE: &[u8] = b"{\"error\":\"too many pending monitor connections\"}\n";
+/// Unauthenticated monitor connections in flight at once (per listener).
+const MONITOR_MAX_PENDING_AUTH: usize = 4;
+/// Longest a pass-phrase line may be, newline excluded.
+const MONITOR_MAX_AUTH_LINE: usize = 1024;
+
+static ACCEPT_LOG: LogThrottle = LogThrottle::new(Duration::from_secs(10));
+static AUTH_FAIL_LOG: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 /// Approximate total bytes the queue may retain (counts included, not just
 /// event count): oversized oldest events are dropped first.
 const MAX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
@@ -52,6 +65,8 @@ pub enum EventKind {
     /// Too many logins were already queued for the Argon2 slot; 503.
     LoginBusy,
     RateLimited,
+    /// The global login failure budget was spent; refused with 429.
+    LoginThrottled,
     /// The log-out form was shown.
     LogoutPage,
     Logout,
@@ -156,6 +171,7 @@ impl MonitorListener {
 trait MonitorStream: Read + Write + Send + 'static {
     fn take_error(&self) -> io::Result<Option<io::Error>>;
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
 }
 
@@ -165,6 +181,9 @@ impl MonitorStream for TcpStream {
     }
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         TcpStream::set_nonblocking(self, nonblocking)
+    }
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, dur)
     }
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         TcpStream::set_write_timeout(self, dur)
@@ -178,6 +197,9 @@ impl MonitorStream for UnixStream {
     }
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         UnixStream::set_nonblocking(self, nonblocking)
+    }
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_read_timeout(self, dur)
     }
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         UnixStream::set_write_timeout(self, dur)
@@ -301,6 +323,18 @@ fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener, MonitorGua
                     // the way out, and locking an unlinked dir would not
                     // exclude a later instance.
                     if f.metadata()?.ino() == std::fs::symlink_metadata(&lockdir)?.ino() {
+                        // The directory keeps the bound socket private; a
+                        // world/group-readable one breaks the guarantee.
+                        let mode = f.metadata()?.permissions().mode() & 0o777;
+                        if mode & 0o077 != 0 {
+                            return Err(io::Error::new(
+                                ErrorKind::PermissionDenied,
+                                format!(
+                                    "{} has mode {mode:04o}; it must be private (0700) — fix its permissions or remove it",
+                                    lockdir.display()
+                                ),
+                            ));
+                        }
                         break f;
                     }
                     tries += 1;
@@ -340,7 +374,7 @@ fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener, MonitorGua
             // accepts a connection here belongs to another process. A
             // refused connect proves nobody is listening; anything else
             // (e.g. permission denied) might be a live socket.
-            match UnixStream::connect(path) {
+            match probe_unix_socket(path, Duration::from_secs(2)) {
                 Ok(_) => {
                     return Err(io::Error::new(
                         ErrorKind::AddrInUse,
@@ -377,26 +411,72 @@ fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener, MonitorGua
         Ok((listener, md.dev(), md.ino()))
     })();
     match result {
-        Ok((listener, dev, ino)) => Ok((
-            UnixMonitorListener {
-                listener,
-                path: path.to_path_buf(),
-            },
-            MonitorGuard {
-                unix: Some(UnixMonitorGuard {
-                    _lock: lock,
+        Ok((listener, dev, ino)) => {
+            // A socket in a world-writable directory can be unlinked and
+            // replaced by another user regardless of its own mode.
+            let pmode = std::fs::metadata(parent)
+                .map(|m| m.permissions().mode())
+                .unwrap_or(0);
+            if pmode & 0o022 != 0 && pmode & 0o1000 == 0 {
+                eprintln!(
+                    "web-safe-block: warning: monitor socket directory {} is writable by other users; put the socket in a private directory",
+                    parent.display()
+                );
+            }
+            Ok((
+                UnixMonitorListener {
+                    listener,
                     path: path.to_path_buf(),
-                    lockdir,
-                    dev,
-                    ino,
-                }),
-            },
-        )),
+                },
+                MonitorGuard {
+                    unix: Some(UnixMonitorGuard {
+                        _lock: lock,
+                        path: path.to_path_buf(),
+                        lockdir,
+                        dev,
+                        ino,
+                    }),
+                },
+            ))
+        }
         Err(e) => {
             let _ = std::fs::remove_file(lockdir.join("s"));
             let _ = std::fs::remove_dir(&lockdir);
             Err(e)
         }
+    }
+}
+
+/// Stale-socket liveness check: connect on a helper thread so a socket
+/// with a full listen backlog (live process, wedged accept loop) cannot
+/// block the bind forever. On timeout the bind fails closed; the helper
+/// thread is abandoned.
+#[cfg(unix)]
+fn probe_unix_socket(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    probe_with(path, timeout, |p| UnixStream::connect(p))
+}
+
+#[cfg(unix)]
+fn probe_with(
+    path: &Path,
+    timeout: Duration,
+    connect: impl Fn(&Path) -> io::Result<UnixStream> + Send + 'static,
+) -> io::Result<UnixStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(connect(&p));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(r) => r,
+        Err(_) => Err(io::Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "monitor socket {} did not answer a liveness probe within {}s; is another process using it?",
+                path.display(),
+                timeout.as_secs()
+            ),
+        )),
     }
 }
 
@@ -445,12 +525,15 @@ pub(crate) struct Counts {
     /// outside `/__wsb/` — probes looking for the app.
     unauth_non_root: u64,
     rate_limited: u64,
+    login_throttled: u64,
     login_busy: u64,
     forbidden: u64,
     reserved: u64,
     other: u64,
     login_error: u64,
     logout_error: u64,
+    /// Failed monitor pass phrase attempts.
+    monitor_auth_failed: u64,
     /// Events evicted from the queue while no monitor was connected.
     dropped_unseen: u64,
 }
@@ -531,6 +614,7 @@ impl DailyCounts {
                 }
             }
             EventKind::RateLimited => c.rate_limited += 1,
+            EventKind::LoginThrottled => c.login_throttled += 1,
             EventKind::LoginBusy => c.login_busy += 1,
             EventKind::Forbidden => c.forbidden += 1,
             EventKind::Reserved => c.reserved += 1,
@@ -538,6 +622,13 @@ impl DailyCounts {
             EventKind::LoginError => c.login_error += 1,
             EventKind::LogoutError => c.logout_error += 1,
             _ => {}
+        }
+    }
+
+    fn monitor_auth_failed(&mut self, now: u64) {
+        self.roll(now);
+        if let Some((_, c)) = self.days.back_mut() {
+            c.monitor_auth_failed += 1;
         }
     }
 
@@ -733,6 +824,12 @@ impl EventQueue {
         true
     }
 
+    /// Bump today's `monitor_auth_failed` counter.
+    pub(crate) fn monitor_auth_failed(&self) {
+        let now = (self.clock)();
+        self.inner.lock().unwrap().daily.monitor_auth_failed(now);
+    }
+
     fn disconnect(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.monitor_connected = false;
@@ -757,18 +854,49 @@ fn event_bytes(e: &Event) -> usize {
 }
 
 /// Run the monitor on its own OS thread. Each accepted client is served on a
-/// further thread so a second client can be turned away immediately.
-pub fn spawn_monitor(listener: MonitorListener, events: Arc<EventQueue>) -> thread::JoinHandle<()> {
+/// further thread so a second client can be turned away immediately. With
+/// `auth` configured, a client must send the pass phrase before it may see
+/// any events (see [`MonitorAuth`]); at most [`MONITOR_MAX_PENDING_AUTH`]
+/// connections may sit in the auth step at once.
+pub fn spawn_monitor(
+    listener: MonitorListener,
+    events: Arc<EventQueue>,
+    auth: Option<Arc<MonitorAuth>>,
+) -> io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("wsb-monitor".into())
         .spawn(move || {
+            let pending_auth = Arc::new(AtomicUsize::new(0));
             loop {
-                let stream = listener.accept();
-                let Ok(mut stream) = stream else {
-                    // accept() can fail fast (e.g. fd exhaustion); don't spin.
-                    thread::sleep(Duration::from_millis(100));
-                    continue;
+                let mut stream = match listener.accept() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        ACCEPT_LOG.log(&format!("web-safe-block: monitor accept failed: {e}"));
+                        // accept() can fail fast (e.g. fd exhaustion); don't spin.
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
                 };
+                if let Some(auth) = auth.clone() {
+                    if pending_auth.load(Ordering::SeqCst) >= MONITOR_MAX_PENDING_AUTH {
+                        // Nonblocking, like the busy write below.
+                        let _ = stream.set_nonblocking(true);
+                        let _ = stream.write_all(TOO_MANY_PENDING_MESSAGE);
+                        continue;
+                    }
+                    pending_auth.fetch_add(1, Ordering::SeqCst);
+                    let conn_events = events.clone();
+                    let pending = pending_auth.clone();
+                    let spawned = thread::Builder::new()
+                        .name("wsb-monitor-conn".into())
+                        .spawn(move || {
+                            serve_authenticated(stream, auth, &conn_events, &pending);
+                        });
+                    if spawned.is_err() {
+                        pending_auth.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    continue;
+                }
                 if !events.try_connect() {
                     // Nonblocking: a stalled client must not hold the
                     // accept loop (and its slot decision) hostage.
@@ -795,7 +923,91 @@ pub fn spawn_monitor(listener: MonitorListener, events: Arc<EventQueue>) -> thre
                 }
             }
         })
-        .expect("failed to spawn monitor thread")
+}
+
+/// The pass-phrase step, then the single-slot check and the event stream.
+/// `pending` is decremented as soon as the auth step finishes, succeeded
+/// or not — the drop guard releases it even on panic.
+fn serve_authenticated(
+    mut stream: Box<dyn MonitorStream>,
+    auth: Arc<MonitorAuth>,
+    events: &EventQueue,
+    pending: &AtomicUsize,
+) {
+    struct PendingGuard<'a>(&'a AtomicUsize);
+    impl Drop for PendingGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let pending_guard = PendingGuard(pending);
+    if !authenticate(&mut *stream, &auth, events).unwrap_or(false) {
+        return;
+    }
+    drop(pending_guard);
+    if !events.try_connect() {
+        let _ = stream.set_nonblocking(true);
+        let _ = stream.write_all(BUSY_MESSAGE);
+        return;
+    }
+    // A panic must still free the monitor slot.
+    struct Guard<'a>(&'a EventQueue);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.disconnect();
+        }
+    }
+    let _guard = Guard(events);
+    let _ = serve_monitor(stream, events);
+}
+
+/// The pass-phrase exchange: send `auth_required`, read one line of at most
+/// [`MONITOR_MAX_AUTH_LINE`] bytes within `auth.timeout`, verify under the
+/// shared Argon2 slot. On any failure (timeout, EOF, over-length, bad UTF-8,
+/// wrong phrase) the client gets the failure message after `fail_delay` and
+/// the attempt is counted and logged. Returns true only on success.
+fn authenticate(
+    stream: &mut dyn MonitorStream,
+    auth: &MonitorAuth,
+    events: &EventQueue,
+) -> io::Result<bool> {
+    stream.write_all(AUTH_REQUIRED_MESSAGE)?;
+    // Blocking reads with a per-read deadline; the stream is switched to
+    // the nonblocking read_eof handling only after this step.
+    let deadline = Instant::now() + auth.timeout;
+    let mut line = zeroize::Zeroizing::new(Vec::new());
+    let got_line = loop {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() || line.len() >= MONITOR_MAX_AUTH_LINE {
+            break false;
+        }
+        if stream.set_read_timeout(Some(remain)).is_err() {
+            break false;
+        }
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) => break false,
+            Ok(_) if byte[0] == b'\n' => break true,
+            Ok(_) => line.push(byte[0]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break false,
+        }
+    };
+    let phrase = got_line
+        .then(|| std::str::from_utf8(&line))
+        .and_then(|r| r.ok())
+        .map(|s| s.strip_suffix('\r').unwrap_or(s));
+    if let Some(phrase) = phrase
+        && auth.verify(phrase)
+    {
+        return Ok(true);
+    }
+    thread::sleep(auth.fail_delay);
+    let _ = stream.set_nonblocking(true);
+    let _ = stream.write_all(AUTH_FAILED_MESSAGE);
+    events.monitor_auth_failed();
+    AUTH_FAIL_LOG.log("web-safe-block: monitor authentication failed");
+    Ok(false)
 }
 
 fn serve_monitor(mut stream: Box<dyn MonitorStream>, events: &EventQueue) -> io::Result<()> {
@@ -1100,6 +1312,7 @@ mod tests {
             EventKind::LoginSucceeded,
             EventKind::LoginFailed,
             EventKind::RateLimited,
+            EventKind::LoginThrottled,
             EventKind::LoginBusy,
             EventKind::Forbidden,
             EventKind::Reserved,
@@ -1113,6 +1326,7 @@ mod tests {
         assert_eq!(c.login_succeeded, 1);
         assert_eq!(c.login_failed, 1);
         assert_eq!(c.rate_limited, 1);
+        assert_eq!(c.login_throttled, 1);
         assert_eq!(c.login_busy, 1);
         assert_eq!(c.forbidden, 1);
         assert_eq!(c.reserved, 1);
@@ -1228,7 +1442,7 @@ mod tests {
         let s = serde_json::to_string(&reports[0]).unwrap();
         assert_eq!(
             s,
-            "{\"kind\":\"daily_counts\",\"day\":\"2024-10-04\",\"since\":\"2024-10-04T01:00:00Z\",\"final\":true,\"counts\":{\"login_succeeded\":1,\"login_failed\":0,\"unauth_non_root\":0,\"rate_limited\":0,\"login_busy\":0,\"forbidden\":0,\"reserved\":0,\"other\":0,\"login_error\":0,\"logout_error\":0,\"dropped_unseen\":0}}"
+            "{\"kind\":\"daily_counts\",\"day\":\"2024-10-04\",\"since\":\"2024-10-04T01:00:00Z\",\"final\":true,\"counts\":{\"login_succeeded\":1,\"login_failed\":0,\"unauth_non_root\":0,\"rate_limited\":0,\"login_throttled\":0,\"login_busy\":0,\"forbidden\":0,\"reserved\":0,\"other\":0,\"login_error\":0,\"logout_error\":0,\"monitor_auth_failed\":0,\"dropped_unseen\":0}}"
         );
     }
 
@@ -1364,7 +1578,7 @@ mod tests {
         q.push(ev("/wp-admin"));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        spawn_monitor(MonitorListener::Tcp(listener), q.clone());
+        spawn_monitor(MonitorListener::Tcp(listener), q.clone(), None).unwrap();
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut r = BufReader::new(s);
@@ -1415,7 +1629,7 @@ mod tests {
         q.push(e);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        spawn_monitor(MonitorListener::Tcp(listener), q.clone());
+        spawn_monitor(MonitorListener::Tcp(listener), q.clone(), None).unwrap();
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut r = BufReader::new(s);
@@ -1441,10 +1655,152 @@ mod tests {
         q.disconnect();
     }
 
+    // ---- pass-phrase-protected monitor ----
+
+    const PHRASE: &str = "correct horse battery 42!";
+
+    /// A monitor with pass phrase auth (short timeouts for tests);
+    /// returns (addr, queue).
+    fn auth_monitor(q: Arc<EventQueue>, timeout: Duration, fail_delay: Duration) -> SocketAddr {
+        let mut auth =
+            MonitorAuth::from_phrase(PHRASE, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
+        auth.timeout = timeout;
+        auth.fail_delay = fail_delay;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        spawn_monitor(MonitorListener::Tcp(listener), q, Some(Arc::new(auth))).unwrap();
+        addr
+    }
+
+    /// A monitor client: first reads the `auth_required` line, then sends
+    /// `phrase` if given. Returns the stream and a line reader.
+    fn auth_client(
+        addr: SocketAddr,
+        phrase: Option<&str>,
+    ) -> (TcpStream, std::io::BufReader<TcpStream>) {
+        use std::io::BufReader;
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "{\"kind\":\"auth_required\"}");
+        if let Some(p) = phrase {
+            use std::io::Write;
+            (&s).write_all(format!("{p}\n").as_bytes()).unwrap();
+        }
+        (s, r)
+    }
+
+    /// The next JSON line an auth'd client reads, or None on close/timeout.
+    fn next_line(r: &mut std::io::BufReader<TcpStream>) -> Option<serde_json::Value> {
+        let mut line = String::new();
+        match r.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => serde_json::from_str(&line).ok(),
+        }
+    }
+
+    #[test]
+    fn silent_client_gets_only_auth_required() {
+        let q = Arc::new(EventQueue::new(10));
+        let addr = auth_monitor(
+            q.clone(),
+            Duration::from_millis(300),
+            Duration::from_millis(50),
+        );
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r = std::io::BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "{\"kind\":\"auth_required\"}");
+        // After the timeout the failure line arrives and the conn closes;
+        // daily_counts is never sent.
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        assert!(line.contains("authentication failed"), "{line}");
+        line.clear();
+        assert_eq!(r.read_line(&mut line).unwrap(), 0);
+    }
+
+    #[test]
+    fn wrong_phrase_is_counted_and_closed() {
+        let q = Arc::new(EventQueue::new(10));
+        let addr = auth_monitor(q.clone(), Duration::from_secs(5), Duration::from_millis(50));
+        let (_s, mut r) = auth_client(addr, Some("not the phrase 123?"));
+        let v = next_line(&mut r).unwrap();
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("authentication failed"),
+            "{v}"
+        );
+        assert!(next_line(&mut r).is_none(), "connection not closed");
+        // A later authenticated client sees the failed attempt counted.
+        std::thread::sleep(Duration::from_millis(100));
+        let (_s2, mut r2) = auth_client(addr, Some(PHRASE));
+        let v = next_line(&mut r2).unwrap();
+        assert_eq!(v["kind"], "daily_counts");
+        assert_eq!(v["counts"]["monitor_auth_failed"], 1);
+    }
+
+    #[test]
+    fn right_phrase_gets_daily_then_events() {
+        let q = Arc::new(EventQueue::new(10));
+        q.push(ev("/x"));
+        let addr = auth_monitor(q.clone(), Duration::from_secs(5), Duration::from_millis(50));
+        let (_s, mut r) = auth_client(addr, Some(PHRASE));
+        assert_eq!(next_line(&mut r).unwrap()["kind"], "daily_counts");
+        assert_eq!(next_line(&mut r).unwrap()["kind"], "login_page");
+        q.disconnect();
+    }
+
+    #[test]
+    fn pending_client_does_not_hold_the_slot() {
+        let q = Arc::new(EventQueue::new(10));
+        let addr = auth_monitor(
+            q.clone(),
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+        );
+        // An unauthenticated client stays parked in the auth step...
+        let (_parked, _r) = auth_client(addr, None);
+        std::thread::sleep(Duration::from_millis(100));
+        // ...while an authenticated one still gets the stream.
+        let (_s, mut r) = auth_client(addr, Some(PHRASE));
+        assert_eq!(next_line(&mut r).unwrap()["kind"], "daily_counts");
+        q.disconnect();
+    }
+
+    #[test]
+    fn too_many_pending_connections_rejected() {
+        let q = Arc::new(EventQueue::new(10));
+        let addr = auth_monitor(
+            q.clone(),
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+        );
+        let mut parked = Vec::new();
+        for _ in 0..MONITOR_MAX_PENDING_AUTH {
+            parked.push(auth_client(addr, None));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r = std::io::BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(line.contains("too many pending"), "{line}");
+        drop(parked);
+        q.disconnect();
+    }
+
     #[cfg(unix)]
     mod unix {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         use std::os::unix::net::{UnixListener, UnixStream};
 
         // Short paths: sun_path is limited (~104 bytes on macOS).
@@ -1489,8 +1845,11 @@ mod tests {
             // The listener still accepts via the published path after the
             // temporary name was unlinked.
             UnixStream::connect(&path).unwrap();
-            std::fs::remove_dir_all(&dir).unwrap();
+            drop(listener);
             drop(guard);
+            assert!(!path.exists(), "guard removed the socket");
+            assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
+            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         /// The temporary bind path must not push a path that fits in
@@ -1503,8 +1862,10 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("monitor.sock");
             assert!(path.as_os_str().len() < 104, "{}", path.display());
-            let _bound = bind_monitor(&unix_addr(&path)).unwrap();
+            let bound = bind_monitor(&unix_addr(&path)).unwrap();
             UnixStream::connect(&path).unwrap();
+            drop(bound);
+            assert!(!path.exists(), "guard removed the socket");
             std::fs::remove_dir_all(&base).unwrap();
         }
 
@@ -1516,9 +1877,13 @@ mod tests {
                 let _dead = UnixListener::bind(&path).unwrap();
             }
             assert!(path.exists(), "dropped listener leaves the file");
-            let (listener, _guard) = bind_monitor(&unix_addr(&path)).unwrap();
+            let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
             assert!(matches!(listener, MonitorListener::Unix(_)));
             UnixStream::connect(&path).unwrap();
+            drop(listener);
+            drop(guard);
+            assert!(!path.exists(), "guard removed the socket");
+            assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
@@ -1529,11 +1894,19 @@ mod tests {
             let path = sock("m.sock");
             let dir = path.parent().unwrap().to_path_buf();
             let lockdir = dir.join(".m.sock");
-            std::fs::create_dir(&lockdir).unwrap();
+            // Crash litter keeps the mode the bind created it with.
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&lockdir)
+                .unwrap();
             std::fs::File::create(lockdir.join("s")).unwrap();
-            let (listener, _guard) = bind_monitor(&unix_addr(&path)).unwrap();
+            let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
             assert!(matches!(listener, MonitorListener::Unix(_)));
             UnixStream::connect(&path).unwrap();
+            drop(listener);
+            drop(guard);
+            assert!(!path.exists(), "guard removed the socket");
+            assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
@@ -1556,6 +1929,53 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
+        /// A lock directory that already exists with permissive mode is
+        /// refused — the privacy of the bound socket depends on it.
+        #[test]
+        fn bind_monitor_refuses_permissive_lockdir() {
+            let path = sock("m.sock");
+            let dir = path.parent().unwrap().to_path_buf();
+            let lockdir = dir.join(".m.sock");
+            std::fs::create_dir(&lockdir).unwrap();
+            std::fs::set_permissions(&lockdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = bind_monitor(&unix_addr(&path)).unwrap_err();
+            assert!(err.to_string().contains("mode 0755"), "{err}");
+            assert!(lockdir.exists(), "pre-existing lockdir left alone");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// A socket in a world-writable parent directory still binds; the
+        /// exposure is a warning, not a refusal.
+        #[test]
+        fn bind_monitor_warns_writable_parent() {
+            let path = sock("m.sock");
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
+            assert!(matches!(listener, MonitorListener::Unix(_)));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            drop(listener);
+            drop(guard);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// A liveness probe that never answers fails the bind closed
+        /// (a socket with a full backlog cannot stall startup).
+        #[test]
+        fn probe_timeout_fails_closed() {
+            let err = probe_with(
+                Path::new("/tmp/wsb-probe-test"),
+                Duration::from_millis(50),
+                |_| {
+                    std::thread::sleep(Duration::from_secs(60));
+                    unreachable!()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+            assert!(err.to_string().contains("liveness probe"), "{err}");
+        }
+
         #[test]
         fn bind_monitor_live_socket_in_use() {
             let path = sock("m.sock");
@@ -1564,6 +1984,7 @@ mod tests {
             let err = bind_monitor(&unix_addr(&path)).unwrap_err();
             assert!(err.to_string().contains("in use"), "{err}");
             assert!(path.exists(), "live socket left alone");
+            drop(_live);
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
@@ -1584,7 +2005,7 @@ mod tests {
             let dir = path.parent().unwrap().to_path_buf();
             let (listener, _guard) = bind_monitor(&unix_addr(&path)).unwrap();
             let q = Arc::new(EventQueue::new(10));
-            spawn_monitor(listener, q.clone());
+            spawn_monitor(listener, q.clone(), None).unwrap();
             let mut e = ev("/x");
             e.kind = EventKind::LoginSucceeded;
             q.push(e);
@@ -1613,6 +2034,11 @@ mod tests {
             r2.read_line(&mut line).unwrap();
             assert!(line.contains("already connected"), "{line}");
             q.disconnect();
+            // The listener was consumed by spawn_monitor; dropping the
+            // guard is the orderly shutdown.
+            drop(_guard);
+            assert!(!path.exists(), "guard removed the socket");
+            assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
