@@ -149,27 +149,33 @@ fn list_users(settings: Settings) -> ExitCode {
     }
 }
 
-/// Read the first line of stdin (at most 1024 bytes, newline excluded).
+/// Read the first line of stdin (at most 1024 bytes excluding its LF or
+/// CRLF terminator).
 fn read_stdin_line() -> Result<zeroize::Zeroizing<String>, String> {
     use std::io::Read;
     let mut stdin = std::io::stdin().lock();
-    let mut buf = Vec::new();
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(1026));
     let mut byte = [0u8; 1];
     loop {
         match stdin.read(&mut byte) {
             Ok(0) => break,
             Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) if buf.len() >= 1024 => {
+            Ok(_) if buf.len() > 1025 => {
                 return Err("pass phrase line longer than 1024 bytes".into());
             }
             Ok(_) => buf.push(byte[0]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("cannot read stdin: {e}")),
         }
     }
-    let buf = zeroize::Zeroizing::new(buf);
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    if buf.len() > 1024 {
+        return Err("pass phrase line longer than 1024 bytes".into());
+    }
     let line =
         std::str::from_utf8(&buf).map_err(|_| "pass phrase line is not UTF-8".to_string())?;
-    let line = line.strip_suffix('\r').unwrap_or(line);
     if line.is_empty() {
         return Err("empty pass phrase".into());
     }
@@ -258,6 +264,13 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
     } else {
         "socket permissions only"
     };
+    // A TCP monitor port is reachable by every local process; a unix
+    // socket can be locked down with file permissions instead.
+    let tcp_note = if matches!(monitor_addr, MonitorAddr::Tcp(_)) {
+        " (a unix:/path monitor socket avoids local TCP exposure)"
+    } else {
+        ""
+    };
     rt.block_on(async move {
         let limits = config.limits;
         let listener = match tokio::net::TcpListener::bind(listen).await {
@@ -280,7 +293,7 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
         // Report the addresses actually bound: port 0 resolves to a real port
         // and a unix monitor reports its published path.
         let bound = listener.local_addr().map(|a| a.to_string());
-        println!("web-safe-block: monitor on {bound_monitor} (queue {queue_len} events, {auth_mode})");
+        println!("web-safe-block: monitor on {bound_monitor} (queue {queue_len} events, {auth_mode}){tcp_note}");
         println!(
             "web-safe-block: listening on {}, upstream {}, users {}, session TTL {}s, cookie_secure={}",
             bound.as_deref().unwrap_or("?"),

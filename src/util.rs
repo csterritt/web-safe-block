@@ -160,8 +160,9 @@ pub(crate) fn html_escape(s: &str) -> String {
 }
 
 /// Split an HTTP list header value on commas that are outside double-quoted
-/// strings (a `\"` escape does not close the quote).
-fn split_http_list(s: &str) -> Vec<&str> {
+/// strings (a `\"` escape does not close the quote). `None` when a quote is
+/// never closed: the commas inside cannot be trusted to be inside a string.
+fn split_http_list(s: &str) -> Option<Vec<&str>> {
     let mut out = Vec::new();
     let (mut start, mut quoted, mut escaped) = (0, false, false);
     for (i, b) in s.bytes().enumerate() {
@@ -176,8 +177,11 @@ fn split_http_list(s: &str) -> Vec<&str> {
             start = i + 1;
         }
     }
+    if quoted {
+        return None;
+    }
     out.push(&s[start..]);
-    out
+    Some(out)
 }
 
 /// Rewrite the caching headers of a gated upstream response so a shared
@@ -195,7 +199,12 @@ pub(crate) fn rewrite_cache_control(headers: &mut HeaderMap) {
     let mut directives = Vec::new();
     for value in headers.get_all(header::CACHE_CONTROL).iter() {
         if let Ok(s) = value.to_str() {
-            for d in split_http_list(s) {
+            // An unclosed quote makes the comma structure unknowable: drop
+            // the whole value rather than misparse it.
+            let Some(list) = split_http_list(s) else {
+                continue;
+            };
+            for d in list {
                 let d = d.trim();
                 if d.is_empty() {
                     continue;
@@ -442,7 +451,15 @@ pub(crate) fn cross_site(headers: &HeaderMap, secure: bool) -> bool {
                     }
                     None => false,
                 };
+                // Anything after the authority — a path, query or fragment
+                // — makes the Origin non-canonical: fail closed. http::Uri
+                // normalizes a bare authority to path "/", so inspect the
+                // raw text after "//" instead.
+                let bare = origin
+                    .find("://")
+                    .is_some_and(|i| !origin[i + 3..].contains(['/', '?', '#']));
                 !scheme_ok
+                    || !bare
                     || !u
                         .authority()
                         .is_some_and(|a| a.as_str().eq_ignore_ascii_case(host.trim()))
@@ -803,6 +820,21 @@ mod tests {
             case(Some("no-cache=\"a\\\",b\", max-age=5")),
             "private, no-cache=\"a\\\",b\", max-age=5"
         );
+        // An unclosed quote drops that whole value.
+        assert_eq!(case(Some("x=\"a, public, s-maxage=3600")), "private");
+        {
+            let mut h = HeaderMap::new();
+            h.append(header::CACHE_CONTROL, HeaderValue::from_static("max-age=9"));
+            h.append(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("x=\"unclosed"),
+            );
+            rewrite_cache_control(&mut h);
+            assert_eq!(
+                h.get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+                "private, max-age=9"
+            );
+        }
     }
 
     #[test]
@@ -854,6 +886,19 @@ mod tests {
             &h(&[("origin", "http://nohost.example")]),
             false
         ));
+        // Anything after the authority in the Origin is cross-site.
+        for tail in ["/", "/path", "?q=1", "#frag"] {
+            assert!(
+                cross_site(
+                    &h(&[
+                        ("origin", &format!("https://example.com{tail}")),
+                        ("host", "example.com")
+                    ]),
+                    true
+                ),
+                "{tail}"
+            );
+        }
         assert!(cross_site(&h(&[]), false));
         assert!(cross_site(&h(&[("host", "example.com")]), true));
         // Secure (https) deployment: an http Origin is cross-site.

@@ -138,9 +138,14 @@ pub fn verify_phrase(salt: &str, phrase: &str, expected_hex: &str) -> Result<boo
     Ok(hex_eq(&computed, expected_hex))
 }
 
+/// `name` as a double-quoted SQL identifier (PRAGMAs take no bind params).
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// Column names of `table`, or an empty Vec if it does not exist.
 fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
-    conn.prepare(&format!("PRAGMA table_info({table})"))?
+    conn.prepare(&format!("PRAGMA table_info({})", quoted(table)))?
         .query_map([], |r| r.get::<_, String>(1))?
         .collect()
 }
@@ -169,7 +174,7 @@ fn stale_schema_err(path: &Path) -> String {
 /// Column (name, declared type, NOT NULL) tuples of `table`, or an empty
 /// Vec if it does not exist.
 fn table_info(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, String, bool)>> {
-    conn.prepare(&format!("PRAGMA table_info({table})"))?
+    conn.prepare(&format!("PRAGMA table_info({})", quoted(table)))?
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(1)?,
@@ -182,18 +187,26 @@ fn table_info(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, S
 
 /// Key columns (name, collation) of every UNIQUE index on `table`.
 fn unique_indexes(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Vec<(String, String)>>> {
-    let mut stmt = conn.prepare(&format!("PRAGMA index_list({table})"))?;
+    let mut stmt = conn.prepare(&format!("PRAGMA index_list({})", quoted(table)))?;
     let names: Vec<String> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
-        .filter(|(_, unique)| *unique != 0)
-        .map(|(n, _)| n)
+        // A partial index enforces uniqueness on a subset only; it does not
+        // count.
+        .filter(|(_, unique, partial)| *unique != 0 && *partial == 0)
+        .map(|(n, _, _)| n)
         .collect();
     drop(stmt);
     let mut out = Vec::new();
     for idx in names {
-        let mut stmt = conn.prepare(&format!("PRAGMA index_xinfo({idx})"))?;
+        let mut stmt = conn.prepare(&format!("PRAGMA index_xinfo({})", quoted(&idx)))?;
         let cols: Vec<(String, String)> = stmt
             .query_map([], |r| {
                 Ok((
@@ -274,7 +287,7 @@ fn schema_problem(conn: &Connection) -> rusqlite::Result<Option<String>> {
         {
             return Ok(Some("sessions.cookie_string must be UNIQUE".into()));
         }
-        let mut stmt = conn.prepare("PRAGMA foreign_key_list(sessions)")?;
+        let mut stmt = conn.prepare("PRAGMA foreign_key_list(\"sessions\")")?;
         let fk_ok = stmt
             .query_map([], |r| {
                 Ok((
@@ -330,29 +343,41 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// The db file and its existing WAL sidecars that are accessible to
-/// group/other users, with each file's mode (stat'ed once here).
-#[cfg(unix)]
-fn exposed_files(path: &Path) -> Vec<(PathBuf, u32)> {
-    use std::os::unix::fs::PermissionsExt;
+/// The db file and its WAL sidecars.
+fn db_files(path: &Path) -> [PathBuf; 3] {
     [
         path.to_path_buf(),
         sidecar(path, "-wal"),
         sidecar(path, "-shm"),
     ]
-    .into_iter()
-    .filter_map(|p| {
-        let mode = p.metadata().ok()?.permissions().mode() & 0o777;
-        (mode & 0o077 != 0).then_some((p, mode))
-    })
-    .collect()
+}
+
+/// The existing files among `paths` that are accessible to group/other
+/// users, with each file's mode (stat'ed once here).
+#[cfg(unix)]
+fn exposed_files(paths: &[PathBuf]) -> Vec<(PathBuf, u32)> {
+    use std::os::unix::fs::PermissionsExt;
+    paths
+        .iter()
+        .filter_map(|p| {
+            let mode = p.metadata().ok()?.permissions().mode() & 0o777;
+            (mode & 0o077 != 0).then_some((p.clone(), mode))
+        })
+        .collect()
 }
 
 /// Warn (never chmod) if an existing db or its WAL sidecars are accessible
 /// to group/other users.
 #[cfg(unix)]
 pub(crate) fn warn_if_exposed(path: &Path) {
-    let exposed = exposed_files(path);
+    warn_if_files_exposed(&db_files(path));
+}
+
+/// Warn (never chmod) on every existing file in `paths` that is accessible
+/// to group/other users.
+#[cfg(unix)]
+pub(crate) fn warn_if_files_exposed(paths: &[PathBuf]) {
+    let exposed = exposed_files(paths);
     if exposed.is_empty() {
         return;
     }
@@ -373,6 +398,9 @@ pub(crate) fn warn_if_exposed(path: &Path) {
 
 #[cfg(not(unix))]
 pub(crate) fn warn_if_exposed(_path: &Path) {}
+
+#[cfg(not(unix))]
+pub(crate) fn warn_if_files_exposed(_paths: &[PathBuf]) {}
 
 enum OpenKind {
     /// `add-user`: create the file if missing; no users table required.
@@ -518,16 +546,17 @@ pub fn add_users(
     add_users_chunked(conn, input, err, 64)
 }
 
-/// Read one line into `buf` — at most MAX_LINE+1 bytes, so an over-long
-/// line is recognizable. Ok(false) at EOF with nothing read.
+/// Read one line into `buf` — at most MAX_LINE+2 bytes (content plus a
+/// CRLF terminator), so an over-long line is recognizable. Ok(false) at
+/// EOF with nothing read.
 fn read_line_capped(input: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<bool> {
     buf.clear();
-    while buf.len() <= MAX_LINE {
+    while buf.len() <= MAX_LINE + 1 {
         let avail = input.fill_buf()?;
         if avail.is_empty() {
             return Ok(!buf.is_empty());
         }
-        let room = MAX_LINE + 1 - buf.len();
+        let room = MAX_LINE + 2 - buf.len();
         let n = match avail.iter().position(|b| *b == b'\n') {
             Some(i) if i < room => i + 1,
             _ => room,
@@ -590,7 +619,7 @@ fn add_users_inner(
 ) -> rusqlite::Result<()> {
     let mut pending: Vec<Pending> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut buf = Vec::new();
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(MAX_LINE + 2));
     let mut line_no = 0;
     loop {
         match read_line_capped(&mut input, &mut buf) {
@@ -603,9 +632,17 @@ fn add_users_inner(
             }
         }
         line_no += 1;
-        if buf.len() == MAX_LINE + 1 && *buf.last().unwrap() != b'\n' {
-            // Over MAX_LINE bytes without a newline: drop the rest.
-            if let Err(e) = discard_line(&mut input) {
+        // A line is at most MAX_LINE bytes excluding its terminator; the
+        // buffer may hold MAX_LINE content bytes plus CR and LF.
+        let ended = buf.last() == Some(&b'\n');
+        if ended {
+            buf.pop();
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        if buf.len() > MAX_LINE {
+            if !ended && let Err(e) = discard_line(&mut input) {
                 let _ = writeln!(err, "line {line_no}: unreadable: {e}");
                 *skipped += 1;
                 break;
@@ -613,12 +650,6 @@ fn add_users_inner(
             let _ = writeln!(err, "line {line_no}: skipped: longer than {MAX_LINE} bytes");
             *skipped += 1;
             continue;
-        }
-        if buf.last() == Some(&b'\n') {
-            buf.pop();
-        }
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
         }
         let line = match std::str::from_utf8(&buf) {
             Ok(l) => l,
@@ -630,7 +661,7 @@ fn add_users_inner(
         };
         let mut words = line.split_whitespace();
         let Some(name) = words.next() else { continue };
-        let phrase: String = words.collect();
+        let phrase = zeroize::Zeroizing::new(words.collect::<String>());
         let problem = if name.len() > 64 || !name.chars().all(|c| c.is_ascii_graphic()) {
             Some(format!(
                 "user name '{name}' must be 1-64 printable ASCII characters"
@@ -673,6 +704,7 @@ fn add_users_inner(
         if pending.len() >= chunk {
             commit_users(conn, &pending, err, skipped, added)?;
             pending.clear();
+            seen.clear();
         }
     }
     commit_users(conn, &pending, err, skipped, added)
@@ -895,6 +927,7 @@ fn hex_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
 
     fn mem_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -1255,9 +1288,7 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!("wsb-nolock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("nolock");
         let path = dir.join(DB_FILE);
         let conn = open_for_add(&path).unwrap();
         let mut err = Vec::new();
@@ -1278,7 +1309,6 @@ mod tests {
             String::from_utf8_lossy(&err)
         );
         drop(conn);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1288,9 +1318,7 @@ mod tests {
             pass_phrase TEXT    NOT NULL UNIQUE,
             is_admin    BOOLEAN NOT NULL
         )";
-        let dir = std::env::temp_dir().join(format!("wsb-old-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("old");
         let path = dir.join(DB_FILE);
 
         // A database from before per-user salts existed cannot be migrated.
@@ -1325,7 +1353,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1335,9 +1362,7 @@ mod tests {
             cookie_string TEXT    NOT NULL UNIQUE,
             timestamp     INTEGER NOT NULL
         )";
-        let dir = std::env::temp_dir().join(format!("wsb-oldsess-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("oldsess");
         let path = dir.join(DB_FILE);
 
         // A current users table but a sessions table without `created`.
@@ -1359,19 +1384,12 @@ mod tests {
         ] {
             assert!(err.contains("predates the current schema"), "{err}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Build a db file with `ddl` in a fresh temp dir; return (dir, path).
-    fn schema_db(ddl: &str) -> (PathBuf, PathBuf) {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "wsb-schema-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    /// The TempDir must outlive the path.
+    fn schema_db(ddl: &str) -> (TempDir, PathBuf) {
+        let dir = TempDir::new("schema");
         let path = dir.join(DB_FILE);
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(ddl).unwrap();
@@ -1460,10 +1478,32 @@ mod tests {
             ),
         ];
         for (ddl, expect) in cases {
-            let (dir, path) = schema_db(ddl);
+            let (_dir, path) = schema_db(ddl);
             assert_schema_rejected(&path, expect);
-            std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// Index names needing quoting work, and a partial unique index does
+    /// not satisfy the user_name uniqueness requirement.
+    #[test]
+    fn punctuated_index_and_partial_index() {
+        let (_dir, path) = schema_db(&format!(
+            "{VALID_USERS}; CREATE UNIQUE INDEX \"users-name\" ON users(user_name);"
+        ));
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(schema_problem(&conn).unwrap(), None);
+        drop(conn);
+
+        let (_dir, path) = schema_db(
+            "CREATE TABLE users (
+                user_name TEXT NOT NULL COLLATE NOCASE,
+                salt TEXT NOT NULL,
+                pass_phrase TEXT NOT NULL,
+                is_admin BOOLEAN NOT NULL
+            ); CREATE UNIQUE INDEX \"part-idx\" ON users(user_name)
+               WHERE user_name != '';",
+        );
+        assert_schema_rejected(&path, "users.user_name must be UNIQUE COLLATE NOCASE");
     }
 
     #[test]
@@ -1520,22 +1560,19 @@ mod tests {
             ),
         ];
         for (ddl, expect) in cases {
-            let (dir, path) = schema_db(&format!("{VALID_USERS}; {ddl}"));
+            let (_dir, path) = schema_db(&format!("{VALID_USERS}; {ddl}"));
             assert_schema_rejected(&path, expect);
-            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 
     #[test]
     fn fresh_and_valid_schema_accepted() {
         // A freshly created database passes the structural check.
-        let (dir, path) = schema_db("");
+        let (_dir, path) = schema_db("");
         open_for_add(&path).unwrap();
         // And so does a fully initialized one.
-        let (dir2, path2) = schema_db(VALID_USERS);
+        let (_dir2, path2) = schema_db(VALID_USERS);
         open_for_add(&path2).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        std::fs::remove_dir_all(&dir2).unwrap();
     }
 
     #[test]
@@ -1564,8 +1601,7 @@ mod tests {
 
     #[test]
     fn store_open_and_lookup() {
-        let dir = std::env::temp_dir().join(format!("wsb-users-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("users");
         let path = dir.join(DB_FILE);
         let _ = std::fs::remove_file(&path);
 
@@ -1634,13 +1670,11 @@ mod tests {
             })
         );
         assert_eq!(store.lookup("admin1", "bigsecret!").unwrap(), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn file_dbs_use_wal_journal_mode() {
-        let dir = std::env::temp_dir().join(format!("wsb-wal-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("wal");
         let path = dir.join(DB_FILE);
         let _ = std::fs::remove_file(&path);
 
@@ -1666,27 +1700,26 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |r| r.get(0))
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn exposed_files_includes_wal_sidecars() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("wsb-exposed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("exposed");
         let path = dir.join(DB_FILE);
         let conn = open_for_add(&path).unwrap();
-        assert!(exposed_files(&path).is_empty(), "fresh db is 0600");
+        assert!(
+            exposed_files(&db_files(&path)).is_empty(),
+            "fresh db is 0600"
+        );
         // A loose -wal sidecar is reported even when the db itself is tight.
         conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (x); INSERT INTO t VALUES (1);").unwrap();
         let wal = sidecar(&path, "-wal");
         assert!(wal.exists(), "wal file exists");
         std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(exposed_files(&path), vec![(wal, 0o644)]);
+        assert_eq!(exposed_files(&db_files(&path)), vec![(wal, 0o644)]);
         drop(conn);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1708,6 +1741,5 @@ mod tests {
             .execute("DROP TABLE users", [])
             .unwrap();
         assert!(store.lookup("alice", "anything at all 1!").is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 use crate::monitor::MonitorAddr;
 use crate::upstream::Upstream;
+use crate::users;
 
 pub const CONFIG_FILE: &str = "config.toml";
 
@@ -70,7 +71,7 @@ max_connections = 100
 upstream_max_buf_size = 65536
 "#;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSettings {
     users_db: PathBuf,
@@ -88,7 +89,7 @@ struct RawSettings {
     upstream_max_buf_size: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Settings {
     /// Resolved against the config file's directory.
     pub users_db: PathBuf,
@@ -108,6 +109,34 @@ pub struct Settings {
     pub max_buf_size: usize,
     pub max_connections: usize,
     pub upstream_max_buf_size: usize,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("users_db", &self.users_db)
+            .field("listen_addr", &self.listen_addr)
+            .field(
+                "edge_secret",
+                &if self.edge_secret.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("upstream", &self.upstream)
+            .field("front_page_message", &self.front_page_message)
+            .field("session_ttl_secs", &self.session_ttl_secs)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("monitor_addr", &self.monitor_addr)
+            .field("monitor_passphrase_path", &self.monitor_passphrase_path)
+            .field("monitor_queue_len", &self.monitor_queue_len)
+            .field("max_header_size", &self.max_header_size)
+            .field("max_buf_size", &self.max_buf_size)
+            .field("max_connections", &self.max_connections)
+            .field("upstream_max_buf_size", &self.upstream_max_buf_size)
+            .finish()
+    }
 }
 
 fn hint(path: &Path) -> String {
@@ -132,6 +161,8 @@ pub fn load(path: &Path) -> Result<Settings, String> {
         }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
+    // The file may hold the edge secret and names the pass-phrase files.
+    users::warn_if_files_exposed(&[path.to_path_buf()]);
     let raw: RawSettings = toml::from_str(&text)
         .map_err(|e| format!("invalid config file {}: {e}", path.display()))?;
     let bad = |msg: String| format!("invalid config file {}: {msg}", path.display());
@@ -204,18 +235,22 @@ pub fn load(path: &Path) -> Result<Settings, String> {
     })
 }
 
-/// Write [`DEFAULT_CONFIG`] to `path`, refusing to overwrite an existing file.
+/// Write [`DEFAULT_CONFIG`] to `path`, refusing to overwrite an existing
+/// file. The file is created owner-only (0600): it can hold a secret.
 pub fn write_default(path: &Path) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| match e.kind() {
-            ErrorKind::AlreadyExists => {
-                format!("{} already exists; not overwriting it", path.display())
-            }
-            _ => format!("cannot create {}: {e}", path.display()),
-        })?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => {
+            format!("{} already exists; not overwriting it", path.display())
+        }
+        _ => format!("cannot create {}: {e}", path.display()),
+    })?;
     file.write_all(DEFAULT_CONFIG.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
@@ -225,11 +260,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("wsb-settings-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(name: &str) -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new(&format!("settings-{name}"))
     }
 
     fn load_str(text: &str) -> Result<Settings, String> {
@@ -237,9 +269,7 @@ mod tests {
         let dir = temp_dir(&N.fetch_add(1, Ordering::SeqCst).to_string());
         let path = dir.join(CONFIG_FILE);
         std::fs::write(&path, text).unwrap();
-        let r = load(&path);
-        std::fs::remove_dir_all(&dir).unwrap();
-        r
+        load(&path)
     }
 
     fn replace(key: &str, line: &str) -> String {
@@ -277,7 +307,16 @@ mod tests {
 
         let err = write_default(&path).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_default_creates_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("mode");
+        let path = dir.join(CONFIG_FILE);
+        write_default(&path).unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

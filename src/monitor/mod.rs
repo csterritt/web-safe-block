@@ -1,0 +1,301 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! Local-only access reporting.
+//!
+//! Request handlers push [`Event`]s into a bounded [`EventQueue`] without
+//! blocking. A listener thread accepts monitor clients — a loopback TCP
+//! port or a unix socket — and serves each on its own thread. When
+//! [`MonitorAuth`] is configured (required for TCP, optional for unix) the
+//! client must first send its pass phrase on one line inside the auth
+//! timeout; a failure budget caps failed attempts across all connections
+//! and slow or junk lines count against it too. At most one monitor may be
+//! connected at a time; extras get an error line and are closed.
+//!
+//! A connected monitor first receives one `daily_counts` line per
+//! retained day, then queued events as JSON lines, at most `MAX_BATCH`
+//! per write; events are marked consumed only once written and are
+//! re-reported if the connection drops unacknowledged. When the queue is
+//! full the oldest events are overwritten — counted as `dropped` for a
+//! connected monitor, `dropped_unseen` otherwise. [`DailyCounts`] keeps
+//! the day's per-kind counters in memory only.
+
+mod conn;
+mod daily;
+mod queue;
+mod unix;
+
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::str::FromStr;
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::path::PathBuf;
+
+use serde::Serialize;
+
+#[cfg(unix)]
+use crate::upstream::unix_socket_path;
+
+pub use conn::spawn_monitor;
+pub use queue::EventQueue;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// Unauthenticated request; the login page was shown.
+    LoginPage,
+    LoginFailed,
+    LoginSucceeded,
+    /// User lookup failed; the attempt did not count against the rate limit.
+    LoginError,
+    /// Too many logins were already queued for the Argon2 slot; 503.
+    LoginBusy,
+    RateLimited,
+    /// The global login failure budget was spent; refused with 429.
+    LoginThrottled,
+    /// The log-out form was shown.
+    LogoutPage,
+    Logout,
+    /// The session could not be durably revoked; it remains valid.
+    LogoutError,
+    /// Cross-site POST to a `/__wsb/` endpoint; rejected unchanged.
+    Forbidden,
+    /// Authenticated request forwarded upstream.
+    Proxied,
+    /// Authenticated request asked for a protocol upgrade; refused with 501.
+    Upgrade,
+    /// Request for /robots.txt; answered by the gate.
+    Robots,
+    /// Request for an unknown path under `/__wsb/`.
+    Reserved,
+    /// Anything else, e.g. wrong method or malformed login form.
+    Other,
+}
+
+/// Where the monitor listens: a loopback TCP address or a unix socket.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MonitorAddr {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl FromStr for MonitorAddr {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(rest) = s.strip_prefix("unix:") {
+            #[cfg(unix)]
+            return unix_socket_path("monitor_addr", rest).map(MonitorAddr::Unix);
+            #[cfg(not(unix))]
+            {
+                let _ = rest;
+                return Err("unix socket monitor_addr is only supported on Unix".into());
+            }
+        }
+        let addr: SocketAddr = s
+            .parse()
+            .map_err(|_| format!("monitor_addr is not a valid address or unix:/path: {s:?}"))?;
+        if !addr.ip().is_loopback() {
+            return Err(format!(
+                "monitor_addr must be a loopback address, got {addr}"
+            ));
+        }
+        Ok(MonitorAddr::Tcp(addr))
+    }
+}
+
+impl fmt::Display for MonitorAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MonitorAddr::Tcp(a) => a.fmt(f),
+            #[cfg(unix)]
+            MonitorAddr::Unix(p) => write!(f, "unix:{}", p.display()),
+        }
+    }
+}
+
+/// A bound monitor listener, TCP or unix socket.
+#[derive(Debug)]
+pub enum MonitorListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(UnixMonitorListener),
+}
+
+/// A unix listener plus the path it was published at (for logging and
+/// the guard's cleanup check).
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct UnixMonitorListener {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl MonitorListener {
+    fn accept(&self) -> io::Result<Box<dyn MonitorStream>> {
+        match self {
+            MonitorListener::Tcp(l) => l.accept().map(|(s, _)| Box::new(s) as _),
+            #[cfg(unix)]
+            MonitorListener::Unix(l) => l.listener.accept().map(|(s, _)| Box::new(s) as _),
+        }
+    }
+
+    /// The address clients connect to; for unix the published socket path.
+    pub fn local_addr(&self) -> MonitorAddr {
+        match self {
+            // unwrap: a bound TcpListener always has a local address.
+            MonitorListener::Tcp(l) => MonitorAddr::Tcp(l.local_addr().unwrap()),
+            #[cfg(unix)]
+            MonitorListener::Unix(l) => MonitorAddr::Unix(l.path.clone()),
+        }
+    }
+}
+
+/// The stream operations the monitor loop needs; both TcpStream and
+/// UnixStream provide them natively.
+trait MonitorStream: Read + Write + Send + 'static {
+    fn take_error(&self) -> io::Result<Option<io::Error>>;
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
+}
+
+impl MonitorStream for TcpStream {
+    fn take_error(&self) -> io::Result<Option<io::Error>> {
+        TcpStream::take_error(self)
+    }
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
+    }
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, dur)
+    }
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, dur)
+    }
+}
+
+#[cfg(unix)]
+impl MonitorStream for UnixStream {
+    fn take_error(&self) -> io::Result<Option<io::Error>> {
+        UnixStream::take_error(self)
+    }
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        UnixStream::set_nonblocking(self, nonblocking)
+    }
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_read_timeout(self, dur)
+    }
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_write_timeout(self, dur)
+    }
+}
+
+/// Keeps a bound unix monitor socket exclusively owned: it holds the flock
+/// on the socket's lock directory and, on drop (orderly shutdown), unlinks
+/// the published socket if it is still ours and removes the lock directory.
+/// A no-op for TCP (and off Unix).
+#[derive(Debug)]
+pub struct MonitorGuard {
+    #[cfg(unix)]
+    _unix: Option<unix::UnixMonitorGuard>,
+}
+
+/// Bind the monitor address. A unix socket is created mode 0600 (bound in
+/// a private lock directory next to it, then hard-linked into place with
+/// no clobber) inside an existing directory; a stale socket file at the
+/// path is replaced, a live one or a non-socket is an error. The returned
+/// [`MonitorGuard`] must be held as long as the socket should stay bound;
+/// dropping it unlinks a unix socket.
+pub fn bind_monitor(addr: &MonitorAddr) -> io::Result<(MonitorListener, MonitorGuard)> {
+    match addr {
+        MonitorAddr::Tcp(a) => {
+            // from_str enforces this already; repeat it so a library caller
+            // building the enum directly cannot publish a remote monitor.
+            if !a.ip().is_loopback() {
+                return Err(io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("monitor_addr must be a loopback address, got {a}"),
+                ));
+            }
+            TcpListener::bind(a).map(|l| (MonitorListener::Tcp(l), MonitorGuard::none()))
+        }
+        #[cfg(unix)]
+        MonitorAddr::Unix(path) => {
+            unix::bind_unix_monitor(path).map(|(l, g)| (MonitorListener::Unix(l), g))
+        }
+    }
+}
+
+impl MonitorGuard {
+    #[cfg(unix)]
+    pub(crate) fn none() -> Self {
+        MonitorGuard { _unix: None }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn none() -> Self {
+        MonitorGuard {}
+    }
+}
+
+/// What a handler reports about a request; attached as a response extension.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub kind: EventKind,
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Event {
+    /// Assigned by [`EventQueue::push`].
+    pub seq: u64,
+    /// UTC RFC 3339 timestamp, assigned by [`EventQueue::push`].
+    pub time: String,
+    pub kind: EventKind,
+    pub status: u16,
+    pub ip: String,
+    pub method: String,
+    pub path: String,
+    pub user: Option<String>,
+    pub user_agent: Option<String>,
+    /// True if any field was truncated to its size cap.
+    pub truncated: bool,
+}
+
+/// Cut `s` at `max` bytes, on a char boundary; reports whether it cut.
+pub fn truncate_at(s: &str, max: usize) -> (String, bool) {
+    if s.len() <= max {
+        return (s.to_string(), false);
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (s[..end].to_string(), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_at_cases() {
+        assert_eq!(truncate_at("abc", 10), ("abc".to_string(), false));
+        assert_eq!(truncate_at("abcdef", 3), ("abc".to_string(), true));
+        // Cut backs off to a char boundary.
+        let s = "ab\u{1f600}cd"; // emoji is 4 bytes: a(1) b(1) 😀(4) c(1) d(1)
+        let (t, cut) = truncate_at(s, 4);
+        assert!(cut);
+        assert_eq!(t, "ab");
+        assert_eq!(truncate_at(s, 6).0, "ab\u{1f600}");
+        assert_eq!(truncate_at("", 0), ("".to_string(), false));
+    }
+}

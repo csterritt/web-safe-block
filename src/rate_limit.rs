@@ -10,13 +10,30 @@ use std::time::{Duration, Instant};
 pub(crate) const RATE_LIMIT_MAX_FAILURES: usize = 10;
 pub(crate) const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(15 * 60);
 
-/// Under one lock: prune the key's stale timestamps, refuse once it has
-/// RATE_LIMIT_MAX_FAILURES in the window, else record this attempt now.
+/// Under one lock: prune the key's stale timestamps and report whether it
+/// may make another attempt (fewer than RATE_LIMIT_MAX_FAILURES recorded
+/// in the window). Nothing is inserted or evicted.
+pub(crate) fn attempt_allowed(failures: &mut HashMap<String, Vec<Instant>>, key: &str) -> bool {
+    let now = Instant::now();
+    if let Some(v) = failures.get_mut(key) {
+        v.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
+        if v.is_empty() {
+            failures.remove(key);
+        }
+    }
+    !failures
+        .get(key)
+        .is_some_and(|v| v.len() >= RATE_LIMIT_MAX_FAILURES)
+}
+
+/// Under one lock: prune the key's stale timestamps, insert this attempt
+/// and return its instant, or None when the key raced to
+/// RATE_LIMIT_MAX_FAILURES since `attempt_allowed` checked.
 pub(crate) fn reserve_attempt(
     failures: &mut HashMap<String, Vec<Instant>>,
     max_keys: usize,
     key: &str,
-) -> bool {
+) -> Option<Instant> {
     let now = Instant::now();
     if let Some(v) = failures.get_mut(key) {
         v.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
@@ -28,7 +45,7 @@ pub(crate) fn reserve_attempt(
         .get(key)
         .is_some_and(|v| v.len() >= RATE_LIMIT_MAX_FAILURES)
     {
-        return false;
+        return None;
     }
     if !failures.contains_key(key) && failures.len() >= max_keys {
         failures.retain(|_, v| {
@@ -46,13 +63,16 @@ pub(crate) fn reserve_attempt(
     }
     let v = failures.entry(key.to_string()).or_default();
     v.push(now);
-    true
+    Some(now)
 }
 
-/// Undo a reserved attempt that turned out not to be a login failure.
-pub(crate) fn refund_attempt(failures: &mut HashMap<String, Vec<Instant>>, key: &str) {
-    if let Some(v) = failures.get_mut(key) {
-        v.pop();
+/// Undo a reserved attempt that turned out not to be a login failure
+/// (removes the exact instant `t`, searching from the back).
+pub(crate) fn refund_attempt(failures: &mut HashMap<String, Vec<Instant>>, key: &str, t: Instant) {
+    if let Some(v) = failures.get_mut(key)
+        && let Some(i) = v.iter().rposition(|e| *e == t)
+    {
+        v.remove(i);
         if v.is_empty() {
             failures.remove(key);
         }
@@ -119,6 +139,12 @@ impl GlobalBudget {
             self.entries.remove(i);
         }
     }
+
+    /// Number of reservations currently held.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 #[cfg(test)]
@@ -130,27 +156,32 @@ mod tests {
         let max_keys = 3;
         let mut failures = HashMap::new();
         for i in 0..RATE_LIMIT_MAX_FAILURES {
-            assert!(reserve_attempt(&mut failures, max_keys, "a"));
+            assert!(reserve_attempt(&mut failures, max_keys, "a").is_some());
             let _ = i;
         }
-        assert!(!reserve_attempt(&mut failures, max_keys, "a"));
+        assert!(!attempt_allowed(&mut failures, "a"));
+        assert!(reserve_attempt(&mut failures, max_keys, "a").is_none());
         assert_eq!(failures["a"].len(), RATE_LIMIT_MAX_FAILURES);
 
         // New keys evict the key whose most recent failure is oldest.
         let mut failures = HashMap::new();
-        assert!(reserve_attempt(&mut failures, max_keys, "old"));
+        assert!(reserve_attempt(&mut failures, max_keys, "old").is_some());
         std::thread::sleep(Duration::from_millis(2));
         for k in ["b", "c"] {
-            assert!(reserve_attempt(&mut failures, max_keys, k));
+            assert!(reserve_attempt(&mut failures, max_keys, k).is_some());
         }
         assert_eq!(failures.len(), 3);
-        assert!(reserve_attempt(&mut failures, max_keys, "new"));
+        assert!(reserve_attempt(&mut failures, max_keys, "new").is_some());
         assert_eq!(failures.len(), 3);
         assert!(!failures.contains_key("old"), "{failures:?}");
 
-        // Refund removes the newest timestamp and the key when empty.
-        refund_attempt(&mut failures, "new");
-        assert!(!failures.contains_key("new"));
+        // Refund removes the exact instant and the key when empty.
+        let t = reserve_attempt(&mut failures, max_keys, "gone").unwrap();
+        let other = reserve_attempt(&mut failures, max_keys, "gone").unwrap();
+        refund_attempt(&mut failures, "gone", t);
+        assert_eq!(failures["gone"].len(), 1);
+        refund_attempt(&mut failures, "gone", other);
+        assert!(!failures.contains_key("gone"));
     }
 
     #[test]
@@ -159,13 +190,14 @@ mod tests {
         let mut failures = HashMap::new();
         // A throttled key keeps its budget: it is never the eviction victim.
         for _ in 0..RATE_LIMIT_MAX_FAILURES {
-            assert!(reserve_attempt(&mut failures, max_keys, "throttled"));
+            assert!(reserve_attempt(&mut failures, max_keys, "throttled").is_some());
         }
-        assert!(!reserve_attempt(&mut failures, max_keys, "throttled"));
-        assert!(reserve_attempt(&mut failures, max_keys, "one-a"));
+        assert!(!attempt_allowed(&mut failures, "throttled"));
+        assert!(reserve_attempt(&mut failures, max_keys, "throttled").is_none());
+        assert!(reserve_attempt(&mut failures, max_keys, "one-a").is_some());
         std::thread::sleep(Duration::from_millis(2));
-        assert!(reserve_attempt(&mut failures, max_keys, "one-b"));
-        assert!(reserve_attempt(&mut failures, max_keys, "new"));
+        assert!(reserve_attempt(&mut failures, max_keys, "one-b").is_some());
+        assert!(reserve_attempt(&mut failures, max_keys, "new").is_some());
         assert!(failures.contains_key("throttled"), "{failures:?}");
         assert!(
             !failures.contains_key("one-a"),

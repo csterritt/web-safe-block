@@ -1,6 +1,6 @@
 # ADR 0003 — CF-Connecting-IP is trusted only from a loopback peer
 
-Status: accepted (2026-11); amended 2026-11-21 (Q-T1, option A); amended 2026-11-29 (review-7 item 1: shared-secret edge header); amended 2026-11-29 (review-7 item 1: shared-secret edge header)
+Status: accepted (2026-11); amended 2026-11-21 (Q-T1, option A); amended 2026-11-29 (review-7 item 1: shared-secret edge header)
 
 ## Decision
 

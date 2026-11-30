@@ -1,0 +1,556 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! The unix-domain monitor socket: exclusive bind via a private lock
+//! directory, live-socket probing, and a guard that unlinks on drop.
+
+#[cfg(unix)]
+use std::io::{self, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::time::Duration;
+
+use super::{MonitorGuard, UnixMonitorListener};
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub(super) struct UnixMonitorGuard {
+    /// Open fd holding the flock on `lockdir`; dropping it frees the lock.
+    _lock: std::fs::File,
+    path: PathBuf,
+    lockdir: PathBuf,
+    /// Identity of the socket we published, so drop never removes a
+    /// different file that appeared at `path`.
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl Drop for UnixMonitorGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(md) = std::fs::symlink_metadata(&self.path)
+            && md.dev() == self.dev
+            && md.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        let _ = std::fs::remove_dir(&self.lockdir);
+        // `_lock` closes here, releasing the flock.
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener, MonitorGuard)> {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("monitor socket path {} has no file name", path.display()),
+        )
+    })?;
+    let lockdir = parent.join(format!(".{}", name.to_string_lossy()));
+
+    // The lock directory is both the private temp dir and the mutual-
+    // exclusion token: exactly one live web-safe-block can flock it, so a
+    // second instance can never clobber or remove a live socket.
+    let lock = {
+        let mut tries = 0;
+        loop {
+            match std::fs::DirBuilder::new().mode(0o700).create(&lockdir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    // Crash litter is fine only if it is a real directory.
+                    if !std::fs::symlink_metadata(&lockdir)?.is_dir() {
+                        return Err(io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            format!("{} exists and is not a directory", lockdir.display()),
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            let f = std::fs::File::open(&lockdir)?;
+            match f.try_lock() {
+                Ok(()) => {
+                    // Confirm the dir we locked is still the linked one: a
+                    // failing concurrent bind removes its own lockdir on
+                    // the way out, and locking an unlinked dir would not
+                    // exclude a later instance.
+                    if f.metadata()?.ino() == std::fs::symlink_metadata(&lockdir)?.ino() {
+                        // The directory keeps the bound socket private; a
+                        // world/group-readable one breaks the guarantee.
+                        let mode = f.metadata()?.permissions().mode() & 0o777;
+                        if mode & 0o077 != 0 {
+                            return Err(io::Error::new(
+                                ErrorKind::PermissionDenied,
+                                format!(
+                                    "{} has mode {mode:04o}; it must be private (0700) — fix its permissions or remove it",
+                                    lockdir.display()
+                                ),
+                            ));
+                        }
+                        break f;
+                    }
+                    tries += 1;
+                    if tries > 3 {
+                        return Err(io::Error::new(
+                            ErrorKind::AddrInUse,
+                            format!(
+                                "monitor socket {} is in use by another web-safe-block",
+                                path.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        ErrorKind::AddrInUse,
+                        format!(
+                            "monitor socket {} is in use by another web-safe-block",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+    };
+
+    let result = (|| {
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            if !md.file_type().is_socket() {
+                return Err(io::Error::new(
+                    ErrorKind::AddrInUse,
+                    format!("{} exists and is not a socket", path.display()),
+                ));
+            }
+            // A live web-safe-block holds the flock, so a socket that still
+            // accepts a connection here belongs to another process. A
+            // refused connect proves nobody is listening; anything else
+            // (e.g. permission denied) might be a live socket.
+            match probe_unix_socket(path, Duration::from_secs(2)) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        ErrorKind::AddrInUse,
+                        format!(
+                            "monitor socket {} is in use by another process",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path)?,
+                Err(e) => return Err(e),
+            }
+        }
+        // Crash litter from a previous bind is ours to remove: we hold
+        // the lock, so nobody else can be using the directory.
+        let _ = std::fs::remove_file(lockdir.join("s"));
+        let sock = lockdir.join("s");
+        let listener = UnixListener::bind(&sock)
+            .map_err(|e| io::Error::new(e.kind(), format!("binding {}: {e}", sock.display())))?;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+        // Publish no-clobber: a path that appears between the check above
+        // and now is left alone and reported instead of being replaced.
+        if let Err(e) = std::fs::hard_link(&sock, path) {
+            return Err(match e.kind() {
+                ErrorKind::AlreadyExists => io::Error::new(
+                    ErrorKind::AddrInUse,
+                    format!("{} already exists", path.display()),
+                ),
+                _ => e,
+            });
+        }
+        std::fs::remove_file(&sock)?;
+        let md = std::fs::symlink_metadata(path)?;
+        Ok((listener, md.dev(), md.ino()))
+    })();
+    match result {
+        Ok((listener, dev, ino)) => {
+            // A socket in a world-writable directory can be unlinked and
+            // replaced by another user regardless of its own mode.
+            let pmode = std::fs::metadata(parent)
+                .map(|m| m.permissions().mode())
+                .unwrap_or(0);
+            if pmode & 0o022 != 0 {
+                eprintln!(
+                    "web-safe-block: warning: monitor socket directory {} is writable by other users; put the socket in a private directory",
+                    parent.display()
+                );
+            }
+            Ok((
+                UnixMonitorListener {
+                    listener,
+                    path: path.to_path_buf(),
+                },
+                MonitorGuard {
+                    _unix: Some(UnixMonitorGuard {
+                        _lock: lock,
+                        path: path.to_path_buf(),
+                        lockdir,
+                        dev,
+                        ino,
+                    }),
+                },
+            ))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(lockdir.join("s"));
+            let _ = std::fs::remove_dir(&lockdir);
+            Err(e)
+        }
+    }
+}
+
+/// Stale-socket liveness check: connect on a helper thread so a socket
+/// with a full listen backlog (live process, wedged accept loop) cannot
+/// block the bind forever. On timeout the bind fails closed; the helper
+/// thread is abandoned.
+#[cfg(unix)]
+fn probe_unix_socket(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    probe_with(path, timeout, |p| UnixStream::connect(p))
+}
+
+#[cfg(unix)]
+fn probe_with(
+    path: &Path,
+    timeout: Duration,
+    connect: impl Fn(&Path) -> io::Result<UnixStream> + Send + 'static,
+) -> io::Result<UnixStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(connect(&p));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(r) => r,
+        Err(_) => Err(io::Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "monitor socket {} did not answer a liveness probe within {}s; is another process using it?",
+                path.display(),
+                timeout.as_secs()
+            ),
+        )),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use crate::monitor::{
+        Event, EventKind, EventQueue, MonitorAddr, MonitorListener, bind_monitor, spawn_monitor,
+    };
+    use crate::monitor_auth::MonitorAuth;
+    use std::io::BufRead;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    fn ev(path: &str) -> Event {
+        Event {
+            seq: 0,
+            time: String::new(),
+            kind: EventKind::LoginPage,
+            status: 401,
+            ip: "1.2.3.4".into(),
+            method: "GET".into(),
+            path: path.into(),
+            user: None,
+            user_agent: None,
+            truncated: false,
+        }
+    }
+
+    // Short paths: sun_path is limited (~104 bytes on macOS).
+    const PHRASE: &str = "correct horse battery 42!";
+
+    fn sock(name: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wsb-mon-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    fn unix_addr(path: &Path) -> MonitorAddr {
+        format!("unix:{}", path.display()).parse().unwrap()
+    }
+
+    #[test]
+    fn bind_monitor_creates_private_socket() {
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
+        assert!(matches!(listener, MonitorListener::Unix(_)));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "umask must not widen the socket");
+        // Only the socket and its lock directory; the temp name is gone.
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                std::ffi::OsString::from(".m.sock"),
+                std::ffi::OsString::from("m.sock")
+            ],
+            "{names:?}"
+        );
+        // The listener still accepts via the published path after the
+        // temporary name was unlinked.
+        UnixStream::connect(&path).unwrap();
+        drop(listener);
+        drop(guard);
+        assert!(!path.exists(), "guard removed the socket");
+        assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The temporary bind path must not push a path that fits in
+    /// sun_path (104 bytes on macOS) over the limit.
+    #[test]
+    fn bind_monitor_long_directory() {
+        let base = sock("x").parent().unwrap().to_path_buf();
+        let pad = 85usize.saturating_sub(base.as_os_str().len() + 1).max(1);
+        let dir = base.join("d".repeat(pad));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("monitor.sock");
+        assert!(path.as_os_str().len() < 104, "{}", path.display());
+        let bound = bind_monitor(&unix_addr(&path)).unwrap();
+        UnixStream::connect(&path).unwrap();
+        drop(bound);
+        assert!(!path.exists(), "guard removed the socket");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn bind_monitor_replaces_stale_socket() {
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        {
+            let _dead = UnixListener::bind(&path).unwrap();
+        }
+        assert!(path.exists(), "dropped listener leaves the file");
+        let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
+        assert!(matches!(listener, MonitorListener::Unix(_)));
+        UnixStream::connect(&path).unwrap();
+        drop(listener);
+        drop(guard);
+        assert!(!path.exists(), "guard removed the socket");
+        assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A crashed run leaves the lock directory and its unpublished `s`
+    /// behind; the next bind cleans both up and succeeds.
+    #[test]
+    fn bind_monitor_clears_lockdir_litter() {
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        let lockdir = dir.join(".m.sock");
+        // Crash litter keeps the mode the bind created it with.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&lockdir)
+            .unwrap();
+        std::fs::File::create(lockdir.join("s")).unwrap();
+        let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
+        assert!(matches!(listener, MonitorListener::Unix(_)));
+        UnixStream::connect(&path).unwrap();
+        drop(listener);
+        drop(guard);
+        assert!(!path.exists(), "guard removed the socket");
+        assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While one instance's guard is alive a second bind is refused, and
+    /// dropping the guard unlinks the socket and the lock directory.
+    #[test]
+    fn bind_monitor_second_instance_refused() {
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
+        let err = bind_monitor(&unix_addr(&path)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+        assert!(err.to_string().contains("web-safe-block"), "{err}");
+        // The first listener is untouched.
+        UnixStream::connect(&path).unwrap();
+        drop(listener);
+        drop(guard);
+        assert!(!path.exists(), "guard removed the socket");
+        assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A lock directory that already exists with permissive mode is
+    /// refused — the privacy of the bound socket depends on it.
+    #[test]
+    fn bind_monitor_refuses_permissive_lockdir() {
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        let lockdir = dir.join(".m.sock");
+        std::fs::create_dir(&lockdir).unwrap();
+        std::fs::set_permissions(&lockdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = bind_monitor(&unix_addr(&path)).unwrap_err();
+        assert!(err.to_string().contains("mode 0755"), "{err}");
+        assert!(lockdir.exists(), "pre-existing lockdir left alone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A socket in a world-writable parent directory still binds; the
+    /// exposure is a warning, not a refusal.
+    #[test]
+    fn bind_monitor_warns_writable_parent() {
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
+        assert!(matches!(listener, MonitorListener::Unix(_)));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        drop(listener);
+        drop(guard);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A liveness probe that never answers fails the bind closed
+    /// (a socket with a full backlog cannot stall startup).
+    #[test]
+    fn probe_timeout_fails_closed() {
+        let err = probe_with(
+            Path::new("/tmp/wsb-probe-test"),
+            Duration::from_millis(50),
+            |_| {
+                std::thread::sleep(Duration::from_secs(60));
+                unreachable!()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
+        assert!(err.to_string().contains("liveness probe"), "{err}");
+    }
+
+    #[test]
+    fn bind_monitor_live_socket_in_use() {
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        let _live = UnixListener::bind(&path).unwrap();
+        let err = bind_monitor(&unix_addr(&path)).unwrap_err();
+        assert!(err.to_string().contains("in use"), "{err}");
+        assert!(path.exists(), "live socket left alone");
+        drop(_live);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bind_monitor_refuses_regular_file() {
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::write(&path, b"keep me").unwrap();
+        bind_monitor(&unix_addr(&path)).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unix_monitor_streams_events() {
+        use std::io::BufReader;
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        let (listener, _guard) = bind_monitor(&unix_addr(&path)).unwrap();
+        let q = Arc::new(EventQueue::new(10));
+        spawn_monitor(listener, q.clone(), None).unwrap();
+        let mut e = ev("/x");
+        e.kind = EventKind::LoginSucceeded;
+        q.push(e);
+
+        let s = UnixStream::connect(&path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
+            "daily_counts"
+        );
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
+            "login_succeeded"
+        );
+
+        // A second connection is refused with the busy error.
+        let s2 = UnixStream::connect(&path).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r2 = BufReader::new(s2);
+        line.clear();
+        r2.read_line(&mut line).unwrap();
+        assert!(line.contains("already connected"), "{line}");
+        q.disconnect();
+        // The listener was consumed by spawn_monitor; dropping the
+        // guard is the orderly shutdown.
+        drop(_guard);
+        assert!(!path.exists(), "guard removed the socket");
+        assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A unix monitor with a pass phrase enforces it: a wrong phrase
+    /// gets the failure message, the right one the daily counts.
+    #[test]
+    fn unix_monitor_enforces_passphrase() {
+        use std::io::Write;
+        let path = sock("m.sock");
+        let dir = path.parent().unwrap().to_path_buf();
+        let (listener, _guard) = bind_monitor(&unix_addr(&path)).unwrap();
+        let q = Arc::new(EventQueue::new(10));
+        let mut auth =
+            MonitorAuth::from_phrase(PHRASE, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
+        auth.timeout = Duration::from_secs(5);
+        auth.fail_delay = Duration::from_millis(10);
+        spawn_monitor(listener, q.clone(), Some(Arc::new(auth))).unwrap();
+
+        let connect = |phrase: &str| {
+            use std::io::BufReader;
+            let s = UnixStream::connect(&path).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "{\"kind\":\"auth_required\"}");
+            s.try_clone()
+                .unwrap()
+                .write_all(format!("{phrase}\n").as_bytes())
+                .unwrap();
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+        assert!(
+            connect("not the phrase")["error"]
+                .as_str()
+                .unwrap()
+                .contains("authentication failed")
+        );
+        assert_eq!(connect(PHRASE)["kind"], "daily_counts");
+        assert_eq!(q.today_counts().monitor_auth_failed, 1);
+        drop(_guard);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

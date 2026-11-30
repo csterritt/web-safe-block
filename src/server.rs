@@ -31,6 +31,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tower::{Service, ServiceExt};
 
 use crate::state::Limits;
+use crate::util::LogThrottle;
+
+/// Persistent accept failures (e.g. fd exhaustion) warn at most once a
+/// minute; the loop itself still backs off 100ms per failure.
+static ACCEPT_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(60));
 
 /// Serve `router` on `listener` until `shutdown` resolves, then drain
 /// in-flight connections for up to `limits.shutdown_timeout`. Enforces
@@ -55,10 +60,8 @@ pub async fn serve(
         .timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout)
         .max_header_size(limits.max_header_size)
-        .max_buf_size(limits.max_buf_size);
-    // Persistent accept failures (e.g. fd exhaustion) warn at most once
-    // a minute; the loop itself still backs off 100ms per failure.
-    let mut last_warned: Option<std::time::Instant> = None;
+        // Hyper will not serve with a buffer under its minimum.
+        .max_buf_size(limits.max_buf_size.max(8192));
     loop {
         let permit = tokio::select! {
             permit = conns.clone().acquire_owned() => {
@@ -78,10 +81,7 @@ pub async fn serve(
             Err(e) => {
                 // accept() can fail fast (e.g. fd exhaustion); don't spin,
                 // and warn rather than retry silently.
-                if last_warned.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                    eprintln!("web-safe-block: accept failed: {e}");
-                    last_warned = Some(std::time::Instant::now());
-                }
+                ACCEPT_FAILED.log(&format!("web-safe-block: accept failed: {e}"));
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }

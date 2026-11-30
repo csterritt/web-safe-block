@@ -9,6 +9,8 @@ mod rate_limit;
 mod server;
 mod sessions;
 mod state;
+#[cfg(test)]
+mod test_support;
 mod upstream;
 mod util;
 

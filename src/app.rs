@@ -5,7 +5,7 @@
 //! Router assembly, per-request event reporting, and state cleanup.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -58,11 +58,13 @@ pub fn build_router(config: Config, events: Arc<EventQueue>) -> Result<Router, S
         .route("/robots.txt", get(robots))
         .fallback(proxy_or_login)
         // Inside record_event so a rejected request is still reported.
+        // The edge secret is checked before the Host is validated: a
+        // request without it gets a flat 403 no matter how malformed.
+        .layer(middleware::from_fn(validate_host))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_edge_secret,
         ))
-        .layer(middleware::from_fn(validate_host))
         .layer(middleware::from_fn_with_state(state.clone(), record_event))
         .with_state(state))
 }
@@ -129,10 +131,67 @@ async fn login_body_deadline(State(limit): State<Duration>, req: Request, next: 
     }
 }
 
+/// An event under construction: pushed to the queue when the last Arc
+/// drops, so a cancelled request still reports whatever provisional
+/// outcome was recorded (defaults: kind `other`, status 499).
+pub(crate) struct PendingEvent {
+    pub(crate) events: Arc<EventQueue>,
+    pub(crate) ev: Mutex<Event>,
+}
+
+impl PendingEvent {
+    /// Set the outcome recorded when the event is pushed.
+    pub(crate) fn set(&self, kind: EventKind, status: u16, user: Option<String>) {
+        let mut ev = self.ev.lock().unwrap();
+        ev.kind = kind;
+        ev.status = status;
+        ev.user = user;
+    }
+}
+
+impl Drop for PendingEvent {
+    fn drop(&mut self) {
+        self.events.push(self.ev.get_mut().unwrap().clone());
+    }
+}
+
+/// A handler's handle on the request's in-flight event. The Weak keeps
+/// nothing alive — proxied requests forward their extensions into the
+/// hyper client, and the event is pushed when `record_event`'s Arc drops.
+#[derive(Clone)]
+pub(crate) struct EventSlot(pub(crate) Weak<PendingEvent>);
+
+impl Default for EventSlot {
+    fn default() -> Self {
+        Self::detached()
+    }
+}
+
+impl EventSlot {
+    /// A slot that never resolves; for unit tests calling handlers directly.
+    pub(crate) fn detached() -> Self {
+        EventSlot(Weak::new())
+    }
+
+    /// Record a provisional outcome for a still-running request, reported
+    /// even if the request future is cancelled afterwards.
+    pub(crate) fn provisional(&self, kind: EventKind, status: u16, user: Option<String>) {
+        if let Some(p) = self.0.upgrade() {
+            p.set(kind, status, user);
+        }
+    }
+
+    /// Keep the event unpushed while the returned Arc lives (move it into
+    /// a blocking closure so a cancelled future cannot lose the outcome).
+    pub(crate) fn hold(&self) -> Option<Arc<PendingEvent>> {
+        self.0.upgrade()
+    }
+}
+
 /// Push one event per request, using the `Outcome` the handler attached.
 static SESSION_RELOAD_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 
-async fn record_event(State(state): State<AppState>, req: Request, next: Next) -> Response {
+async fn record_event(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -160,6 +219,25 @@ async fn record_event(State(state): State<AppState>, req: Request, next: Next) -
         });
     let truncated = m1 || m2 || m3;
     let wsb_path = is_reserved_path(raw_path);
+    // The provisional outcome for a request that never finishes: reported
+    // as a client-closed request when the Arc below drops on cancellation.
+    let pending = Arc::new(PendingEvent {
+        events: state.events.clone(),
+        ev: Mutex::new(Event {
+            seq: 0,
+            time: String::new(),
+            kind: EventKind::Other,
+            status: 499,
+            ip,
+            method,
+            path,
+            user: None,
+            user_agent,
+            truncated,
+        }),
+    });
+    req.extensions_mut()
+        .insert(EventSlot(Arc::downgrade(&pending)));
     let mut resp = next.run(req).await;
     // Axum's own rejections (400/405/413/415/422) carry no Cache-Control;
     // gate answers must never be stored.
@@ -174,18 +252,8 @@ async fn record_event(State(state): State<AppState>, req: Request, next: Next) -
             kind: EventKind::Other,
             user: None,
         });
-    state.events.push(Event {
-        seq: 0,
-        time: String::new(),
-        kind: outcome.kind,
-        status: resp.status().as_u16(),
-        ip,
-        method,
-        path,
-        user: outcome.user,
-        user_agent,
-        truncated,
-    });
+    pending.set(outcome.kind, resp.status().as_u16(), outcome.user);
+    drop(pending); // pushes the event
     resp
 }
 

@@ -240,16 +240,9 @@ impl AppState {
 mod tests {
     use super::*;
 
-    fn store() -> UserStore {
-        let dir = std::env::temp_dir().join(format!(
-            "wsb-state-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// (TempDir, store): the dir must outlive the UserStore.
+    fn store() -> (crate::test_support::TempDir, UserStore) {
+        let dir = crate::test_support::TempDir::new("state-test");
         let path = dir.join(crate::users::DB_FILE);
         let conn = crate::users::open_for_add(&path).unwrap();
         crate::users::add_users(
@@ -259,7 +252,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        UserStore::open(&path).unwrap()
+        (dir, UserStore::open(&path).unwrap())
     }
 
     fn settings(edge_secret: &str) -> crate::settings::Settings {
@@ -283,9 +276,11 @@ mod tests {
 
     #[test]
     fn edge_secret_empty_is_none() {
-        assert_eq!(Config::new(&settings(""), store()).edge_secret, None);
+        let (_d1, s1) = store();
+        assert_eq!(Config::new(&settings(""), s1).edge_secret, None);
+        let (_d2, s2) = store();
         assert_eq!(
-            Config::new(&settings(&"s".repeat(40)), store()).edge_secret,
+            Config::new(&settings(&"s".repeat(40)), s2).edge_secret,
             Some("s".repeat(40))
         );
     }
