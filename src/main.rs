@@ -19,6 +19,7 @@ commands:
   remove-user NAME        remove NAME from the users database
   list-users              show user_name and is_admin for every user
   set-monitor-passphrase  read one pass phrase line from stdin and store its hash for the monitor
+  monitor                 connect to monitor_addr and stream its JSON event lines to stdout
   serve                   run the proxy and the local monitor port
 
 The config file defaults to ./config.toml.";
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
         ("remove-user", Some(name)) => with_settings(&config_path, |s| remove_user(s, name)),
         ("list-users", None) => with_settings(&config_path, list_users),
         ("set-monitor-passphrase", None) => with_settings(&config_path, set_monitor_passphrase),
+        ("monitor", None) => with_settings(&config_path, monitor_client),
         ("serve", None) => with_settings(&config_path, |s| serve(s, &config_path)),
         _ => {
             eprintln!("{USAGE}");
@@ -207,6 +209,108 @@ fn set_monitor_passphrase(settings: Settings) -> ExitCode {
     }
 }
 
+/// Connect to `monitor_addr` (unix or TCP) and copy its JSON event lines
+/// to stdout. Answers the `auth_required` challenge when the server sends
+/// one: the phrase comes from the TTY with echo off when stdin is a
+/// terminal, else from stdin. The write half is never shut down — the
+/// server would read that as the client leaving.
+fn monitor_client(settings: Settings) -> ExitCode {
+    match &settings.monitor_addr {
+        MonitorAddr::Tcp(addr) => match std::net::TcpStream::connect(addr) {
+            Ok(s) => stream_monitor(s),
+            Err(e) => fail(format!("cannot connect to monitor {addr}: {e}")),
+        },
+        MonitorAddr::Unix(path) => match std::os::unix::net::UnixStream::connect(path) {
+            Ok(s) => stream_monitor(s),
+            Err(e) => fail(format!("cannot connect to monitor {}: {e}", path.display())),
+        },
+    }
+}
+
+fn stream_monitor(mut s: impl std::io::Read + std::io::Write) -> ExitCode {
+    use std::io::{BufRead, BufReader, Write};
+    let mut r = BufReader::new(&mut s);
+    let mut line = String::new();
+    match r.read_line(&mut line) {
+        Ok(0) => return fail("monitor closed the connection"),
+        Ok(_) => {}
+        Err(e) => return fail(format!("cannot read from monitor: {e}")),
+    }
+    if line.trim_end() == "{\"kind\":\"auth_required\"}" {
+        let phrase = match read_monitor_phrase() {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        };
+        if r.get_mut()
+            .write_all(phrase.as_bytes())
+            .and_then(|()| r.get_mut().write_all(b"\n"))
+            .is_err()
+        {
+            return fail("cannot send pass phrase to monitor");
+        }
+        line.clear();
+    }
+    // Stream every line to stdout, verbatim. An {"error":…} line before
+    // any data is an authentication refusal, not an event.
+    let mut seen_data = false;
+    loop {
+        if line.is_empty() {
+            match r.read_line(&mut line) {
+                Ok(0) => return ExitCode::SUCCESS,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return fail(format!("cannot read from monitor: {e}")),
+            }
+        }
+        if !seen_data && line.trim_start().starts_with("{\"error\"") {
+            eprint!("{line}");
+            return ExitCode::FAILURE;
+        }
+        seen_data = true;
+        let mut out = std::io::stdout().lock();
+        if out
+            .write_all(line.as_bytes())
+            .and_then(|()| out.flush())
+            .is_err()
+        {
+            return ExitCode::FAILURE;
+        }
+        line.clear();
+    }
+}
+
+/// The monitor pass phrase: prompted on stderr and read from the TTY
+/// with echo off when stdin is a terminal; read one line from stdin
+/// otherwise (piped scripts).
+fn read_monitor_phrase() -> Result<zeroize::Zeroizing<String>, String> {
+    if unsafe { libc::isatty(0) } == 0 {
+        return read_stdin_line();
+    }
+    /// Restores the TTY's termios on drop (turns echo back on).
+    struct EchoOff(libc::termios);
+    impl Drop for EchoOff {
+        fn drop(&mut self) {
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, &self.0);
+            }
+        }
+    }
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
+        return Err("cannot read terminal settings".into());
+    }
+    let mut no_echo = t;
+    no_echo.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(0, libc::TCSANOW, &no_echo) } != 0 {
+        return Err("cannot disable terminal echo".into());
+    }
+    let _echo = EchoOff(t);
+    eprint!("monitor pass phrase: ");
+    let phrase = read_stdin_line();
+    eprintln!();
+    phrase
+}
+
 /// ` -c <path>` for usage hints, or empty for the default config path.
 fn c_flag(path: &Path) -> String {
     if path == Path::new(CONFIG_FILE) {
@@ -216,10 +320,16 @@ fn c_flag(path: &Path) -> String {
     }
 }
 
+/// Like `fail`, but timestamped: serve-time errors are log lines.
+fn serve_fail(msg: impl std::fmt::Display) -> ExitCode {
+    web_safe_block::log_err(&format!("web-safe-block: {msg}"));
+    ExitCode::FAILURE
+}
+
 fn serve(settings: Settings, config_path: &Path) -> ExitCode {
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
-        Err(e) => return fail(format!("cannot start runtime: {e}")),
+        Err(e) => return serve_fail(format!("cannot start runtime: {e}")),
     };
     let (listen, monitor_addr, queue_len) = (
         settings.listen_addr,
@@ -227,40 +337,40 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
         settings.monitor_queue_len,
     );
     if settings.edge_secret.is_empty() {
-        eprintln!(
-            "web-safe-block: warning: edge_secret is empty, so CF-Connecting-IP is trusted from any loopback peer: any local process (including the protected app) can choose the client IP used for the login rate limit, the monitor and X-Forwarded-For"
+        web_safe_block::log_err(
+            "web-safe-block: warning: edge_secret is empty, so CF-Connecting-IP is trusted from any loopback peer: any local process (including the protected app) can choose the client IP used for the login rate limit, the monitor and X-Forwarded-For",
         );
         if !settings.listen_addr.ip().to_canonical().is_loopback() {
-            eprintln!(
+            web_safe_block::log_err(&format!(
                 "web-safe-block: warning: listen_addr {} is not a loopback address; CF-Connecting-IP is only trusted from loopback peers, so clients reaching it directly are rate-limited by their own address",
                 settings.listen_addr
-            );
+            ));
         }
     } else if !settings.listen_addr.ip().to_canonical().is_loopback() {
-        eprintln!(
+        web_safe_block::log_err(&format!(
             "web-safe-block: warning: listen_addr {} is not a loopback address; requests without the edge header are refused, but the port is still reachable directly",
             settings.listen_addr
-        );
+        ));
     }
     // Everything that can fail runs before the monitor socket is published:
     // users DB, TCP bind, router, then bind_monitor (which also cleans up a
     // stale unix socket). The guard unlinks a unix socket on shutdown.
     let config = match UserStore::open(&settings.users_db) {
         Ok(users) => web_safe_block::Config::new(&settings, users),
-        Err(e) => return fail(e),
+        Err(e) => return serve_fail(e),
     };
     // A TCP monitor needs a pass phrase; a unix socket enforces it only
     // when the file exists. A malformed file always fails fast.
     let auth = match MonitorAuth::load(&settings.monitor_passphrase_path, config.hash_slot.clone())
     {
         Ok(a) => a,
-        Err(e) => return fail(e),
+        Err(e) => return serve_fail(e),
     };
     if matches!(monitor_addr, MonitorAddr::Tcp(_)) && auth.is_none() {
-        return fail(format!(
+        return serve_fail(format!(
             "monitor_addr {monitor_addr} is a TCP port, which needs a monitor pass phrase; \
              create one with: web-safe-block{} set-monitor-passphrase < phrase.txt \
-             (or use monitor_addr = \"unix:/absolute/path.sock\")",
+             (or use monitor_addr = \"unix:monitor.sock\")",
             c_flag(config_path)
         ));
     }
@@ -280,36 +390,36 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
         let limits = config.limits;
         let listener = match tokio::net::TcpListener::bind(listen).await {
             Ok(l) => l,
-            Err(e) => return fail(format!("failed to bind {listen}: {e}")),
+            Err(e) => return serve_fail(format!("failed to bind {listen}: {e}")),
         };
         let events = Arc::new(EventQueue::new(queue_len));
         let router = match web_safe_block::build_router(config, events.clone()) {
             Ok(r) => r,
-            Err(e) => return fail(e),
+            Err(e) => return serve_fail(e),
         };
         let (monitor_listener, monitor_guard) = match monitor::bind_monitor(&monitor_addr) {
             Ok(b) => b,
-            Err(e) => return fail(format!("failed to bind monitor {monitor_addr}: {e}")),
+            Err(e) => return serve_fail(format!("failed to bind monitor {monitor_addr}: {e}")),
         };
         let bound_monitor = monitor_listener.local_addr();
         if let Err(e) = monitor::spawn_monitor(monitor_listener, events, auth.map(Arc::new)) {
-            return fail(format!("cannot start monitor: {e}"));
+            return serve_fail(format!("cannot start monitor: {e}"));
         }
         // Report the addresses actually bound: port 0 resolves to a real port
         // and a unix monitor reports its published path.
         let bound = listener.local_addr().map(|a| a.to_string());
-        println!("web-safe-block: monitor on {bound_monitor} (queue {queue_len} events, {auth_mode}){tcp_note}");
-        println!(
+        web_safe_block::log_out(&format!("web-safe-block: monitor on {bound_monitor} (queue {queue_len} events, {auth_mode}){tcp_note}"));
+        web_safe_block::log_out(&format!(
             "web-safe-block: listening on {}, upstream {}, users {}, session TTL {}s, cookie_secure={}",
             bound.as_deref().unwrap_or("?"),
             settings.upstream,
             settings.users_db.display(),
             settings.session_ttl_secs,
             settings.cookie_secure
-        );
+        ));
         let rc = match web_safe_block::serve(listener, router, limits, shutdown_signal()).await {
             Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(format!("server error: {e}")),
+            Err(e) => serve_fail(format!("server error: {e}")),
         };
         drop(monitor_guard);
         rc
@@ -318,7 +428,6 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
 
 /// Resolve on Ctrl-C or (unix) SIGTERM.
 async fn shutdown_signal() {
-    #[cfg(unix)]
     {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             Ok(mut term) => {
@@ -332,8 +441,6 @@ async fn shutdown_signal() {
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]
@@ -374,7 +481,6 @@ mod tests {
         assert_eq!(parse(&["a", "b", "c"]), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn parse_args_non_utf8() {
         use std::os::unix::ffi::OsStringExt;

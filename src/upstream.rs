@@ -8,32 +8,23 @@
 use std::fmt;
 use std::str::FromStr;
 
-#[cfg(unix)]
 use std::future::Future;
-#[cfg(unix)]
 use std::io;
-#[cfg(unix)]
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::pin::Pin;
-#[cfg(unix)]
 use std::sync::Arc;
-#[cfg(unix)]
 use std::task::{Context, Poll};
-#[cfg(unix)]
 use std::time::Duration;
 
 use axum::http::Uri;
 use axum::http::uri::{Authority, Scheme};
 
-#[cfg(unix)]
 use hyper_util::rt::TokioIo;
 
 /// Where authenticated requests are forwarded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upstream {
     Http(Uri),
-    #[cfg(unix)]
     Unix(PathBuf),
 }
 
@@ -49,7 +40,6 @@ impl Upstream {
                 .authority()
                 .cloned()
                 .map(|a| (uri.scheme().cloned().unwrap_or(Scheme::HTTP), a)),
-            #[cfg(unix)]
             Upstream::Unix(_) => Some((Scheme::HTTP, Authority::from_static("localhost"))),
         }
     }
@@ -60,13 +50,7 @@ impl FromStr for Upstream {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some(rest) = s.strip_prefix("unix:") {
-            #[cfg(unix)]
             return unix_upstream(rest).map(Upstream::Unix);
-            #[cfg(not(unix))]
-            {
-                let _ = rest;
-                return Err("unix socket upstream is only supported on Unix".into());
-            }
         }
         http_upstream(s).map(Upstream::Http)
     }
@@ -76,20 +60,17 @@ impl fmt::Display for Upstream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Upstream::Http(uri) => uri.fmt(f),
-            #[cfg(unix)]
             Upstream::Unix(path) => write!(f, "unix:{}", path.display()),
         }
     }
 }
 
-#[cfg(unix)]
 fn unix_upstream(rest: &str) -> Result<PathBuf, String> {
     unix_socket_path("upstream", rest)
 }
 
 /// Validate the part after `unix:`: an absolute path with no NUL bytes.
 /// `setting` names the config key in error messages.
-#[cfg(unix)]
 pub(crate) fn unix_socket_path(setting: &str, rest: &str) -> Result<PathBuf, String> {
     if rest.is_empty() {
         return Err(format!(
@@ -134,14 +115,12 @@ fn http_upstream(s: &str) -> Result<Uri, String> {
 
 /// A connector that dials the configured unix socket, ignoring the request
 /// URI (its authority is only the pool key).
-#[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct UnixConnector {
     path: Arc<PathBuf>,
     connect_timeout: Duration,
 }
 
-#[cfg(unix)]
 impl UnixConnector {
     pub(crate) fn new(path: PathBuf, connect_timeout: Duration) -> Self {
         UnixConnector {
@@ -151,7 +130,6 @@ impl UnixConnector {
     }
 }
 
-#[cfg(unix)]
 impl tower::Service<Uri> for UnixConnector {
     type Response = TokioIo<tokio::net::UnixStream>;
     type Error = io::Error;

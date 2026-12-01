@@ -139,7 +139,7 @@ pub(crate) async fn spawn_upstream(hits: Arc<AtomicUsize>) -> String {
 }
 
 /// Fresh empty directory under the system temp dir.
-pub(crate) fn temp_dir() -> PathBuf {
+fn fresh_path() -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "wsb-it-{}-{}",
@@ -151,9 +151,16 @@ pub(crate) fn temp_dir() -> PathBuf {
     dir
 }
 
-/// Fresh users.db containing alice; returns its path.
-pub(crate) fn user_db() -> PathBuf {
-    let path = temp_dir().join(users::DB_FILE);
+/// A fresh empty directory, removed when the guard drops.
+pub(crate) fn temp_dir() -> TempDir {
+    TempDir(fresh_path())
+}
+
+/// Fresh users.db containing alice; returns (dir guard, db path). The
+/// TempDir must outlive the path.
+pub(crate) fn user_db() -> (TempDir, PathBuf) {
+    let dir = temp_dir();
+    let path = dir.join(users::DB_FILE);
     let conn = users::open_for_add(&path).unwrap();
     users::add_users(
         &conn,
@@ -162,7 +169,7 @@ pub(crate) fn user_db() -> PathBuf {
     )
     .unwrap();
     drop(conn);
-    path
+    (dir, path)
 }
 
 pub(crate) fn bin() -> Command {
@@ -197,6 +204,7 @@ pub(crate) async fn spawn_proxy_on_db(
         None,
         Arc::new(tokio::sync::Mutex::new(())),
         std::future::pending(),
+        None,
     )
     .await;
     (addr, monitor_addr)
@@ -204,6 +212,7 @@ pub(crate) async fn spawn_proxy_on_db(
 
 /// Start the proxy on an existing users.db, serving until `shutdown`
 /// resolves; returns (proxy addr, monitor addr, serve task).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_proxy_serve(
     upstream: &str,
     queue_len: usize,
@@ -212,6 +221,7 @@ pub(crate) async fn spawn_proxy_serve(
     edge_secret: Option<String>,
     hash_slot: Arc<tokio::sync::Mutex<()>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    keep: Option<TempDir>,
 ) -> (SocketAddr, SocketAddr, tokio::task::JoinHandle<()>) {
     let events = Arc::new(EventQueue::new(queue_len));
     let monitor_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -237,6 +247,8 @@ pub(crate) async fn spawn_proxy_serve(
     let addr = listener.local_addr().unwrap();
     let router = web_safe_block::build_router(config, events).unwrap();
     let serve = tokio::spawn(async move {
+        // The db's TempDir lives exactly as long as the server that uses it.
+        let _keep = keep;
         web_safe_block::serve(listener, router, limits, shutdown)
             .await
             .unwrap()
@@ -245,15 +257,39 @@ pub(crate) async fn spawn_proxy_serve(
 }
 
 /// Start the proxy with custom limits on a fresh database;
-/// returns (proxy addr, monitor addr, users.db path).
+/// returns (proxy addr, monitor addr, users.db path). The db's TempDir
+/// is held by the serve task and removed when it ends.
 pub(crate) async fn spawn_proxy_full(
     upstream: &str,
     queue_len: usize,
     limits: Limits,
 ) -> (SocketAddr, SocketAddr, PathBuf) {
-    let db = user_db();
-    let (addr, monitor_addr) = spawn_proxy_on_db(upstream, queue_len, limits, &db).await;
+    let (dir, db) = user_db();
+    let (addr, monitor_addr) = spawn_proxy_on_db_keep(upstream, queue_len, limits, &db, dir).await;
     (addr, monitor_addr, db)
+}
+
+/// `spawn_proxy_on_db` plus ownership of the db's TempDir, moved into the
+/// serve task.
+async fn spawn_proxy_on_db_keep(
+    upstream: &str,
+    queue_len: usize,
+    limits: Limits,
+    db: &std::path::Path,
+    keep: TempDir,
+) -> (SocketAddr, SocketAddr) {
+    let (addr, monitor_addr, _serve) = spawn_proxy_serve(
+        upstream,
+        queue_len,
+        limits,
+        db,
+        None,
+        Arc::new(tokio::sync::Mutex::new(())),
+        std::future::pending(),
+        Some(keep),
+    )
+    .await;
+    (addr, monitor_addr)
 }
 
 /// A raw-TCP keep-alive upstream that replies per path: `/big` and `/mid`
@@ -628,8 +664,8 @@ pub(crate) fn spawn_stalled_upstream() -> tokio::task::JoinHandle<String> {
 
 /// Unix-socket upstream: echoes Host, X-Forwarded-For, Cookie and path so the
 /// test can see exactly what the gate forwarded.
-#[cfg(unix)]
-pub(crate) async fn spawn_unix_upstream() -> PathBuf {
+/// Returns (dir guard, socket path): the TempDir must outlive the socket.
+pub(crate) async fn spawn_unix_upstream() -> (TempDir, PathBuf) {
     async fn echo(req: Request) -> String {
         let h = req.headers();
         let get = |n: &str| {
@@ -652,11 +688,12 @@ pub(crate) async fn spawn_unix_upstream() -> PathBuf {
         )
     }
     // Keep the path short: sun_path is limited (~104 bytes on macOS).
-    let sock = temp_dir().join("s.sock");
+    let dir = temp_dir();
+    let sock = dir.join("s.sock");
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let app = Router::new().fallback(any(echo));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    sock
+    (dir, sock)
 }
 
 /// Read a raw connection until the response head is complete.
@@ -686,6 +723,8 @@ pub(crate) async fn read_head(s: &mut tokio::net::TcpStream) -> String {
 pub(crate) enum ProbeUp {
     /// Read the declared Content-Length fully, then reply 200 "ok".
     DrainThenReply,
+    /// Read requests and their bodies but never reply.
+    Never,
     /// Reply 200 "ok" immediately, then read the declared body before
     /// serving the next request on this connection.
     ReplyFirst,
@@ -734,7 +773,7 @@ pub(crate) async fn spawn_probe_upstream(
                         }
                     };
                     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                    let mut body_start = buf.split_off(head_end + 4);
+                    buf.drain(..head_end + 4);
                     let first = head.lines().next().unwrap_or("").to_string();
                     push(format!("headers for {first}"));
                     let cl: usize = head
@@ -744,12 +783,8 @@ pub(crate) async fn spawn_probe_upstream(
                         .and_then(|(_, v)| v.trim().parse().ok())
                         .unwrap_or(0);
 
-                    let mut total = body_start.len();
-                    if total > 0 {
-                        push(format!("read {total} body bytes (total {total})"));
-                    }
                     match behavior {
-                        ProbeUp::DrainThenReply | ProbeUp::ReplyFirst => {
+                        ProbeUp::DrainThenReply | ProbeUp::ReplyFirst | ProbeUp::Never => {
                             if matches!(behavior, ProbeUp::ReplyFirst)
                                 && s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                                     .await
@@ -757,24 +792,30 @@ pub(crate) async fn spawn_probe_upstream(
                             {
                                 return;
                             }
-                            // Read until the declared body is done (or the
-                            // connection dies), then answer/serve on.
+                            // Consume exactly the declared body. Bytes beyond
+                            // it stay in `buf`: they may be a pipelined next
+                            // request. Consumed bytes are drained, so a parsed
+                            // header is never mistaken for a new one.
+                            let mut total = 0usize;
                             while total < cl {
-                                let mut tmp = [0u8; 8192];
-                                match s.read(&mut tmp).await {
-                                    Ok(0) => {
-                                        push("EOF".into());
-                                        return;
-                                    }
-                                    Ok(k) => {
-                                        total += k;
-                                        push(format!("read {k} body bytes (total {total})"));
-                                    }
-                                    Err(e) => {
-                                        push(format!("read error {e}"));
-                                        return;
+                                if buf.is_empty() {
+                                    let mut tmp = [0u8; 8192];
+                                    match s.read(&mut tmp).await {
+                                        Ok(0) => {
+                                            push("EOF".into());
+                                            return;
+                                        }
+                                        Ok(k) => buf.extend_from_slice(&tmp[..k]),
+                                        Err(e) => {
+                                            push(format!("read error {e}"));
+                                            return;
+                                        }
                                     }
                                 }
+                                let take = (cl - total).min(buf.len());
+                                buf.drain(..take);
+                                total += take;
+                                push(format!("read {take} body bytes (total {total})"));
                             }
                             if matches!(behavior, ProbeUp::DrainThenReply)
                                 && s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -783,7 +824,6 @@ pub(crate) async fn spawn_probe_upstream(
                             {
                                 return;
                             }
-                            body_start.clear();
                             continue 'conn;
                         }
                         ProbeUp::DripChunks => {
@@ -858,7 +898,7 @@ pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
     pub(crate) fn new() -> TempDir {
-        TempDir(temp_dir())
+        TempDir(fresh_path())
     }
 }
 

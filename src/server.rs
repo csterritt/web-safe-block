@@ -115,10 +115,10 @@ pub async fn serve(
         .await
         .is_err()
     {
-        eprintln!(
+        crate::util::log_err(&format!(
             "web-safe-block: shutdown: connections still open after {}s; closing them",
             limits.shutdown_timeout.as_secs()
-        );
+        ));
     }
     drop(abort_tx);
     Ok(())

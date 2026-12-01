@@ -32,15 +32,10 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::str::FromStr;
 use std::time::Duration;
 
-#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
 use std::path::PathBuf;
 
 use serde::Serialize;
-
-#[cfg(unix)]
-use crate::upstream::unix_socket_path;
 
 pub use conn::spawn_monitor;
 pub use queue::EventQueue;
@@ -86,7 +81,6 @@ pub enum EventKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MonitorAddr {
     Tcp(SocketAddr),
-    #[cfg(unix)]
     Unix(PathBuf),
 }
 
@@ -95,13 +89,23 @@ impl FromStr for MonitorAddr {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some(rest) = s.strip_prefix("unix:") {
-            #[cfg(unix)]
-            return unix_socket_path("monitor_addr", rest).map(MonitorAddr::Unix);
-            #[cfg(not(unix))]
-            {
-                let _ = rest;
-                return Err("unix socket monitor_addr is only supported on Unix".into());
+            if rest.is_empty() {
+                return Err(
+                    "monitor_addr unix: requires a path: unix:/absolute/path or unix:name.sock"
+                        .into(),
+                );
             }
+            if rest.starts_with("//") {
+                return Err(format!(
+                    "monitor_addr unix socket uses unix:/path, not unix:{rest}"
+                ));
+            }
+            if rest.contains('\0') {
+                return Err("monitor_addr unix path must not contain NUL bytes".into());
+            }
+            // Relative paths resolve against the config file's directory
+            // (settings::load), exactly like users_db.
+            return Ok(MonitorAddr::Unix(PathBuf::from(rest)));
         }
         let addr: SocketAddr = s
             .parse()
@@ -119,7 +123,6 @@ impl fmt::Display for MonitorAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MonitorAddr::Tcp(a) => a.fmt(f),
-            #[cfg(unix)]
             MonitorAddr::Unix(p) => write!(f, "unix:{}", p.display()),
         }
     }
@@ -129,13 +132,11 @@ impl fmt::Display for MonitorAddr {
 #[derive(Debug)]
 pub enum MonitorListener {
     Tcp(TcpListener),
-    #[cfg(unix)]
     Unix(UnixMonitorListener),
 }
 
 /// A unix listener plus the path it was published at (for logging and
 /// the guard's cleanup check).
-#[cfg(unix)]
 #[derive(Debug)]
 pub struct UnixMonitorListener {
     listener: UnixListener,
@@ -146,7 +147,6 @@ impl MonitorListener {
     fn accept(&self) -> io::Result<Box<dyn MonitorStream>> {
         match self {
             MonitorListener::Tcp(l) => l.accept().map(|(s, _)| Box::new(s) as _),
-            #[cfg(unix)]
             MonitorListener::Unix(l) => l.listener.accept().map(|(s, _)| Box::new(s) as _),
         }
     }
@@ -156,7 +156,6 @@ impl MonitorListener {
         match self {
             // unwrap: a bound TcpListener always has a local address.
             MonitorListener::Tcp(l) => MonitorAddr::Tcp(l.local_addr().unwrap()),
-            #[cfg(unix)]
             MonitorListener::Unix(l) => MonitorAddr::Unix(l.path.clone()),
         }
     }
@@ -186,7 +185,6 @@ impl MonitorStream for TcpStream {
     }
 }
 
-#[cfg(unix)]
 impl MonitorStream for UnixStream {
     fn take_error(&self) -> io::Result<Option<io::Error>> {
         UnixStream::take_error(self)
@@ -208,7 +206,6 @@ impl MonitorStream for UnixStream {
 /// A no-op for TCP (and off Unix).
 #[derive(Debug)]
 pub struct MonitorGuard {
-    #[cfg(unix)]
     _unix: Option<unix::UnixMonitorGuard>,
 }
 
@@ -231,7 +228,6 @@ pub fn bind_monitor(addr: &MonitorAddr) -> io::Result<(MonitorListener, MonitorG
             }
             TcpListener::bind(a).map(|l| (MonitorListener::Tcp(l), MonitorGuard::none()))
         }
-        #[cfg(unix)]
         MonitorAddr::Unix(path) => {
             unix::bind_unix_monitor(path).map(|(l, g)| (MonitorListener::Unix(l), g))
         }
@@ -239,14 +235,8 @@ pub fn bind_monitor(addr: &MonitorAddr) -> io::Result<(MonitorListener, MonitorG
 }
 
 impl MonitorGuard {
-    #[cfg(unix)]
     pub(crate) fn none() -> Self {
         MonitorGuard { _unix: None }
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn none() -> Self {
-        MonitorGuard {}
     }
 }
 

@@ -498,10 +498,9 @@ async fn stalled_client_does_not_hold_upstream_permit() {
 
 /// An authenticated request to a unix-socket upstream keeps the visitor's
 /// Host header, gets X-Forwarded-For, and has wsb_session stripped.
-#[cfg(unix)]
 #[tokio::test]
 async fn unix_upstream_forwards() {
-    let sock = spawn_unix_upstream().await;
+    let (_dir, sock) = spawn_unix_upstream().await;
     let proxy = spawn_proxy(&format!("unix:{}", sock.display())).await;
     let base = format!("http://{proxy}");
     let client = client();
@@ -528,10 +527,10 @@ async fn unix_upstream_forwards() {
 
 /// A unix upstream whose socket does not exist answers 502, like a refused
 /// TCP connection.
-#[cfg(unix)]
 #[tokio::test]
 async fn unix_upstream_missing_socket_is_502() {
-    let sock = temp_dir().join("missing.sock");
+    let _dir = temp_dir();
+    let sock = _dir.join("missing.sock");
     let proxy = spawn_proxy(&format!("unix:{}", sock.display())).await;
     let base = format!("http://{proxy}");
     let client = client();
@@ -678,7 +677,7 @@ async fn shutdown_drains_with_deadline() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let hits = Arc::new(AtomicUsize::new(0));
     let upstream = spawn_upstream(hits).await;
-    let db = user_db();
+    let (_dir, db) = user_db();
     // With no connections, shutdown returns promptly.
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let (_, _, serve) = spawn_proxy_serve(
@@ -691,6 +690,7 @@ async fn shutdown_drains_with_deadline() {
         async move {
             let _ = rx.await;
         },
+        None,
     )
     .await;
     tx.send(()).unwrap();
@@ -714,6 +714,7 @@ async fn shutdown_drains_with_deadline() {
         async move {
             let _ = rx.await;
         },
+        None,
     )
     .await;
     let mut s = tokio::net::TcpStream::connect(proxy).await.unwrap();
@@ -1001,16 +1002,18 @@ async fn reserved_paths_never_forwarded() {
     assert_eq!(hits.load(Ordering::SeqCst), 2, "forwarded paths");
 }
 
-/// (a) S1: a buffering upstream + stalled upload → 504, upstream sees
-/// EOF, the client connection is closed, the permit is freed, and bytes
-/// written after the 504 never reach upstream.
+/// (a) S1: a buffering upstream + stalled upload → the upload idle
+/// timeout aborts it (502), upstream sees EOF, the client connection is
+/// closed, the permit is freed, and bytes written after the 502 never
+/// reach upstream.
 #[tokio::test]
-async fn stalled_upload_504_closes_both_sides() {
+async fn stalled_upload_502_closes_both_sides() {
     use tokio::io::AsyncWriteExt;
     let (upstream, ulog) = spawn_probe_upstream(ProbeUp::DrainThenReply).await;
     let limits = Limits {
         max_upstream_requests: 1,
-        upstream_response_timeout: Duration::from_millis(500),
+        upstream_body_idle_timeout: Duration::from_millis(400),
+        upstream_response_timeout: Duration::from_secs(30),
         ..Limits::default()
     };
     let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
@@ -1027,11 +1030,11 @@ async fn stalled_upload_504_closes_both_sides() {
 
     let (resp, eof, ms) = read_to_end(&mut rd, Duration::from_secs(2)).await;
     let text = String::from_utf8_lossy(&resp).to_string();
-    assert!(text.contains("504"), "no 504 in: {text}");
+    assert!(text.contains("502"), "no 502 in: {text}");
     assert!(eof, "client connection was not closed");
     assert!(ms < 2000, "response took {ms}ms");
 
-    // Bytes written after the 504 may be accepted by TCP but must never
+    // Bytes written after the 502 may be accepted by TCP but must never
     // reach the upstream.
     let _ = wr.write_all(&[b'y'; 100]).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1091,12 +1094,14 @@ async fn stalled_upload_idle_timeout() {
     );
 }
 
-/// (b) S2: a steadily dripped upload still hits the *total* response
-/// timeout — the 500ms deadline is from request start, not idle time.
+/// (b) S2: a steadily dripped upload that takes longer than
+/// `upstream_response_timeout` to a body-buffering upstream now
+/// SUCCEEDS — the header timeout starts only when the upload ends;
+/// stalls stay bounded by the upload idle timeout.
 #[tokio::test]
-async fn dripped_upload_still_504s() {
+async fn dripped_upload_completes_and_gets_response() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (upstream, _ulog) = spawn_probe_upstream(ProbeUp::DrainThenReply).await;
+    let (upstream, ulog) = spawn_probe_upstream(ProbeUp::DrainThenReply).await;
     let limits = Limits {
         max_upstream_requests: 1,
         upstream_response_timeout: Duration::from_millis(500),
@@ -1109,25 +1114,30 @@ async fn dripped_upload_still_504s() {
 
     let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
     let (mut rd, mut wr) = s.into_split();
-    wr.write_all(post_head(proxy, &token, "/up", 1000).as_bytes())
+    wr.write_all(post_head(proxy, &token, "/up", 20).as_bytes())
         .await
         .unwrap();
+    // Drip the 20-byte body over ~1.5s — well past the 500ms header
+    // timeout — then finish it.
+    // The write half stays open well past the response: a half-close
+    // right at upload end could race the reply and discard it.
     let writer = tokio::spawn(async move {
         for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(75)).await;
             if wr.write_all(b"x").await.is_err() {
                 break;
             }
         }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     });
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let start = std::time::Instant::now();
     loop {
-        if start.elapsed() > Duration::from_secs(2) {
-            panic!("no response within 2s");
+        if start.elapsed() > Duration::from_secs(4) {
+            panic!("no response within 4s");
         }
-        match tokio::time::timeout(Duration::from_secs(2), rd.read(&mut tmp)).await {
+        match tokio::time::timeout(Duration::from_secs(4), rd.read(&mut tmp)).await {
             Ok(Ok(0)) | Ok(Err(_)) => break,
             Ok(Ok(k)) => buf.extend_from_slice(&tmp[..k]),
             Err(_) => panic!("read timed out"),
@@ -1137,9 +1147,89 @@ async fn dripped_upload_still_504s() {
         }
     }
     let text = String::from_utf8_lossy(&buf).to_string();
-    assert!(text.contains("504"), "no 504 in: {text}");
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(text.contains("200 OK"), "no 200 in: {text}");
+    assert!(
+        start.elapsed() > Duration::from_millis(500),
+        "answered before the upload ended?"
+    );
     writer.abort();
+    let log = ulog.lock().unwrap().clone();
+    assert!(
+        log.iter().any(|l| l.contains("total 20")),
+        "full upload never reached upstream: {log:?}"
+    );
+}
+
+/// A GET (no body) to an upstream that never answers still 504s at
+/// `upstream_response_timeout`, measured from request start.
+#[tokio::test]
+async fn unanswered_get_504s_at_response_timeout() {
+    let (upstream, _ulog) = spawn_probe_upstream(ProbeUp::Never).await;
+    let limits = Limits {
+        upstream_response_timeout: Duration::from_millis(400),
+        ..Limits::default()
+    };
+    let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let start = std::time::Instant::now();
+    let resp = client
+        .get(format!("{base}/never"))
+        .header(header::COOKIE, format!("wsb_session={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 504);
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+/// Once the upload is complete the response-header timeout runs from
+/// that moment, not from request start: an upstream that drains the body
+/// but never answers 504s `upstream_response_timeout` after the upload
+/// ended.
+#[tokio::test]
+async fn unanswered_upload_504s_after_upload_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (upstream, _ulog) = spawn_probe_upstream(ProbeUp::Never).await;
+    let limits = Limits {
+        upstream_response_timeout: Duration::from_millis(400),
+        ..Limits::default()
+    };
+    let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    wr.write_all(post_head(proxy, &token, "/up", 10).as_bytes())
+        .await
+        .unwrap();
+    // Finish the upload 400ms in; a request-start timer would fire about
+    // now, the upload-end one only ~400ms later.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    wr.write_all(&[b'x'; 10]).await.unwrap();
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let start = std::time::Instant::now();
+    while find_bytes(&buf, b"\r\n\r\n").is_none() {
+        match tokio::time::timeout(Duration::from_secs(3), rd.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(k)) => buf.extend_from_slice(&tmp[..k]),
+            Err(_) => panic!("no response within 3s"),
+        }
+    }
+    let ms = start.elapsed().as_millis() as u64;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    assert!(text.contains("504"), "no 504 in: {text}");
+    assert!(
+        ms >= 300,
+        "504 came {ms}ms in — timer ran from request start, not upload end"
+    );
+    assert!(ms < 2500, "504 took {ms}ms");
 }
 
 /// (c) S3b: an early complete upstream reply ends the upload: the client

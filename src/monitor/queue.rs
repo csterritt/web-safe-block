@@ -8,10 +8,12 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::util::{LockExt, rfc3339};
+
 use super::Event;
 #[cfg(test)]
 use super::daily::Counts;
-use super::daily::{DailyCounts, DayReport, rfc3339};
+use super::daily::{DailyCounts, DayReport};
 
 /// Approximate total bytes the queue may retain (counts included, not just
 /// event count): oversized oldest events are dropped first.
@@ -77,7 +79,7 @@ impl EventQueue {
     /// Add an event, overwriting the oldest unconsumed ones if the queue is
     /// over its count capacity or its total byte budget.
     pub fn push(&self, mut ev: Event) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_or_recover();
         let now = (self.clock)();
         ev.time = rfc3339(UNIX_EPOCH + Duration::from_secs(now));
         inner.next_seq += 1;
@@ -110,11 +112,11 @@ impl EventQueue {
     /// is *not* cleared here: an unacknowledged notice is never lost to a
     /// failed write.
     pub fn pending(&self, timeout: Duration) -> (Vec<Event>, u64) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock_or_recover();
         let (mut inner, _) = self
             .ready
             .wait_timeout_while(inner, timeout, |i| i.events.is_empty() && i.dropped == 0)
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         let dropped = inner.dropped;
         let batch: Vec<Event> = inner.events.iter().take(MAX_BATCH).cloned().collect();
         if let Some(last) = batch.last() {
@@ -126,7 +128,7 @@ impl EventQueue {
     /// Acknowledge what was written to the monitor: remove all events with
     /// `seq <= up_to` and subtract the `dropped` count already reported.
     pub fn ack(&self, up_to: Option<u64>, dropped: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_or_recover();
         if let Some(up_to) = up_to {
             while inner.events.front().is_some_and(|e| e.seq <= up_to) {
                 let ev = inner.events.pop_front().unwrap();
@@ -147,7 +149,7 @@ impl EventQueue {
     /// One report per retained day, oldest first, plus the current UTC
     /// day — both from the same clock sample under the lock.
     pub(super) fn daily_report(&self) -> (Vec<DayReport>, u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_or_recover();
         let now = (self.clock)();
         (inner.daily.report(now), now / 86_400)
     }
@@ -155,12 +157,12 @@ impl EventQueue {
     /// The report for a finished day, if still retained.
     pub(super) fn finished_day(&self, day: u64) -> Option<DayReport> {
         let now = (self.clock)();
-        self.inner.lock().unwrap().daily.finished(day, now)
+        self.inner.lock_or_recover().daily.finished(day, now)
     }
 
     /// Claim the single monitor slot; false if a monitor is already connected.
     pub(super) fn try_connect(&self) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_or_recover();
         if inner.monitor_connected {
             return false;
         }
@@ -174,11 +176,11 @@ impl EventQueue {
     /// Bump today's `monitor_auth_failed` counter.
     pub(crate) fn monitor_auth_failed(&self) {
         let now = (self.clock)();
-        self.inner.lock().unwrap().daily.monitor_auth_failed(now);
+        self.inner.lock_or_recover().daily.monitor_auth_failed(now);
     }
 
     pub(super) fn disconnect(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_or_recover();
         inner.monitor_connected = false;
         // Drops counted but never acknowledged are not lost: they land in
         // today's dropped_unseen so the next monitor can still see them.
@@ -194,7 +196,7 @@ impl EventQueue {
     #[cfg(test)]
     pub(crate) fn today_counts(&self) -> Counts {
         let now = (self.clock)();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_or_recover();
         inner.daily.roll(now);
         inner
             .daily

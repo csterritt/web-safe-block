@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::rate_limit::GlobalBudget;
 use crate::users;
-use crate::util::LogThrottle;
+use crate::util::{LockExt, LogThrottle};
 
 /// File name of the monitor pass phrase hash, resolved against the config
 /// file's directory like `users_db`.
@@ -111,7 +111,7 @@ impl MonitorAuth {
 
     /// Reserve one failure-budget slot before an attempt is judged.
     pub(crate) fn reserve_failure(&self) -> crate::rate_limit::GlobalReserve {
-        self.failures.lock().unwrap().reserve(
+        self.failures.lock_or_recover().reserve(
             std::time::Instant::now(),
             self.max_failures,
             MONITOR_AUTH_FAILURE_WINDOW,
@@ -120,7 +120,7 @@ impl MonitorAuth {
 
     /// Refund a reservation whose attempt turned out not to be a failure.
     pub(crate) fn refund_failure(&self, t: std::time::Instant) {
-        self.failures.lock().unwrap().refund(t);
+        self.failures.lock_or_recover().refund(t);
     }
 }
 
@@ -188,7 +188,6 @@ pub fn write_passphrase_file(path: &Path, phrase: &str) -> Result<(), String> {
     ));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
@@ -292,7 +291,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn write_creates_0600_file() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir();
@@ -326,7 +324,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn write_refuses_dangling_symlink() {
         let dir = temp_dir();
         let path = dir.join(MONITOR_PASSPHRASE_FILE);

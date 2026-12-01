@@ -19,3 +19,7 @@ Deploys and crashes logged everyone out (the trade-off accepted in [0002](./0002
 - Keep memory-only sessions (0002): restart-clear is a nice incident property, but losing every login on each deploy and letting removed users keep surfing were judged worse.
 - A separate sessions file or database: one more file to manage and back up; the sessions table is small and the FK to `users` keeps it consistent for free.
 - Stateless signed cookies: still can't be revoked server-side — rejected again.
+
+## Amendment 2026-12-01 (review 9 follow-up)
+
+The database now carries a schema version stamp: `PRAGMA user_version` is set to `SCHEMA_VERSION` (1) when the schema is created, and `open()` rejects any users.db whose stamp differs — before the structural schema check. The session caps are also enforced on every reload: rows over the per-user cap (newest by `(created, cookie_string)` kept) and then over the global cap are deleted from the table and left out of the in-memory map, so rows written by another process or an older binary are pruned back; the map lock is taken only for the final swap, never across the delete.

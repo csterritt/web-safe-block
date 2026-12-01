@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime};
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use axum::Extension;
@@ -29,8 +28,9 @@ use crate::sessions::{
 use crate::state::AppState;
 use crate::users::StoredSession;
 use crate::util::{
-    LOGOUT_PATH, LogThrottle, clear_cookie_header, cross_site, html_response, login_page,
-    message_para, page_shell, plain_response, rate_limit_key, sanitize_next, session_cookie_header,
+    LOGOUT_PATH, LockExt, LogThrottle, clear_cookie_header, cross_site, html_response, log_err,
+    log_out, login_page, message_para, page_shell, plain_response, rate_limit_key, sanitize_next,
+    session_cookie_header, session_cookie_name,
 };
 
 pub(crate) fn forbidden() -> Response {
@@ -85,10 +85,10 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if let Some(t) = self.ip_t.take() {
-            refund_attempt(&mut self.failures.lock().unwrap(), &self.key, t);
+            refund_attempt(&mut self.failures.lock_or_recover(), &self.key, t);
         }
         if let Some(t) = self.global_t.take() {
-            self.global.lock().unwrap().refund(t);
+            self.global.lock_or_recover().refund(t);
         }
     }
 }
@@ -110,7 +110,7 @@ pub(crate) async fn login(
     let key = rate_limit_key(&headers, Some(peer), state.config.edge_secret.as_deref());
     // Per-IP check first: a key at its cap gets a 429 before anything
     // else is touched (no insert, no eviction, no global spend).
-    if !attempt_allowed(&mut state.failures.lock().unwrap(), &key) {
+    if !attempt_allowed(&mut state.failures.lock_or_recover(), &key) {
         return with_outcome(
             html_response(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -148,23 +148,23 @@ pub(crate) async fn login(
     // CF-Connecting-IP values cannot multiply the daily guess count. It is
     // reserved before the per-IP entry so a refused attempt never inserts
     // or evicts anything in `failures`.
-    let global_t = match state.global_failures.lock().unwrap().reserve(
+    let global_t = match state.global_failures.lock_or_recover().reserve(
         std::time::Instant::now(),
         state.config.limits.max_global_failures,
         state.config.limits.global_failure_window,
     ) {
         GlobalReserve::Reserved(t) => t,
         GlobalReserve::Recovered(t) => {
-            eprintln!("web-safe-block: global login failure budget recovered");
+            log_err("web-safe-block: global login failure budget recovered");
             t
         }
         refused => {
             if matches!(refused, GlobalReserve::NewlyExhausted) {
-                eprintln!(
+                log_err(&format!(
                     "web-safe-block: warning: global login failure budget exhausted ({} failures in {}s); new logins are refused until it recovers",
                     state.config.limits.max_global_failures,
                     state.config.limits.global_failure_window.as_secs()
-                );
+                ));
             }
             return with_outcome(
                 html_response(
@@ -183,11 +183,11 @@ pub(crate) async fn login(
     // The key raced to its cap since `attempt_allowed` ran: refund the
     // global slot and answer the same 429.
     let Some(ip_t) = reserve_attempt(
-        &mut state.failures.lock().unwrap(),
+        &mut state.failures.lock_or_recover(),
         state.config.limits.max_failure_keys,
         &key,
     ) else {
-        state.global_failures.lock().unwrap().refund(global_t);
+        state.global_failures.lock_or_recover().refund(global_t);
         return with_outcome(
             html_response(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -300,11 +300,14 @@ pub(crate) async fn login(
                 };
                 // Plan the evictions first; the map is mutated only once the
                 // rows are durably written, so a failed save evicts nothing.
-                let removed =
-                    evictions(&st.sessions.lock().unwrap(), &st.config.limits, &user_name);
+                let removed = evictions(
+                    &st.sessions.lock_or_recover(),
+                    &st.config.limits,
+                    &user_name,
+                );
                 match st.config.users.save_session(&stored, &removed) {
                     Ok(()) => {
-                        let mut sessions = st.sessions.lock().unwrap();
+                        let mut sessions = st.sessions.lock_or_recover();
                         for k in &removed {
                             sessions.remove(k);
                         }
@@ -316,10 +319,7 @@ pub(crate) async fn login(
                                 created,
                             },
                         );
-                        let _ = writeln!(
-                            std::io::stdout(),
-                            "web-safe-block: user '{user_name}' logged in"
-                        );
+                        log_out(&format!("web-safe-block: user '{user_name}' logged in"));
                         // The session is durable: the success event is
                         // decided here, inside the guarded write.
                         if let Some(p) = hold.as_ref() {
@@ -428,10 +428,10 @@ pub(crate) async fn logout(
         );
         with_outcome(resp, EventKind::Logout, user)
     };
-    // Every wsb_session cookie offered is revoked — a path-scoped sibling
+    // Every session cookie offered is revoked — a path-scoped sibling
     // cookie may shadow the real one. Only values that could be minted
     // tokens are hashed; with none there is nothing to delete.
-    let hashes = minted_token_hashes(&headers);
+    let hashes = minted_token_hashes(&headers, session_cookie_name(state.config.cookie_secure));
     if hashes.is_empty() {
         return done(None);
     }
@@ -439,7 +439,7 @@ pub(crate) async fn logout(
     // a syntactically valid token that is not there can never be a live
     // session: answer without taking session_writes or hitting the db.
     {
-        let sessions = state.sessions.lock().unwrap();
+        let sessions = state.sessions.lock_or_recover();
         if !hashes.iter().any(|h| sessions.contains_key(h)) {
             return done(None);
         }
@@ -454,7 +454,7 @@ pub(crate) async fn logout(
         // Only hashes the map actually holds can be live sessions; unknown
         // values need no database write at all.
         let (present, user) = {
-            let sessions = st.sessions.lock().unwrap();
+            let sessions = st.sessions.lock_or_recover();
             let present: Vec<String> = hashes
                 .iter()
                 .filter(|h| sessions.contains_key(*h))
@@ -471,7 +471,7 @@ pub(crate) async fn logout(
         }
         match st.config.users.delete_sessions(&present) {
             Ok(()) => {
-                let mut sessions = st.sessions.lock().unwrap();
+                let mut sessions = st.sessions.lock_or_recover();
                 for h in &present {
                     sessions.remove(h);
                 }

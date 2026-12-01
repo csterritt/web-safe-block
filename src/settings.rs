@@ -46,10 +46,11 @@ session_ttl_secs = 15552000
 # testing on a non-localhost hostname.
 cookie_secure = true
 
-# Local monitor: a loopback address, or unix:/absolute/path.sock (created
-# with mode 0600, only this user can connect). A TCP monitor requires a
-# monitor pass phrase; create one with `set-monitor-passphrase`.
-monitor_addr = "127.0.0.1:8081"
+# Local monitor: a loopback TCP address, or a unix socket (created with
+# mode 0600, only this user can connect; a relative path is relative to
+# the directory containing this file). A TCP monitor requires a monitor
+# pass phrase; create one with `set-monitor-passphrase`.
+monitor_addr = "unix:monitor.sock"
 
 # How many unreported events the monitor queue keeps.
 monitor_queue_len = 100
@@ -168,7 +169,15 @@ pub fn load(path: &Path) -> Result<Settings, String> {
     let bad = |msg: String| format!("invalid config file {}: {msg}", path.display());
 
     let upstream: Upstream = raw.upstream.parse().map_err(&bad)?;
-    let monitor_addr: MonitorAddr = raw.monitor_addr.parse().map_err(&bad)?;
+    let monitor_addr: MonitorAddr = match raw.monitor_addr.parse().map_err(&bad)? {
+        // A relative unix path resolves against this file's directory,
+        // exactly like users_db below.
+        MonitorAddr::Unix(p) if p.is_relative() => match path.parent() {
+            Some(dir) => MonitorAddr::Unix(dir.join(p)),
+            None => MonitorAddr::Unix(p),
+        },
+        m => m,
+    };
     if raw.users_db.as_os_str().is_empty() {
         return Err(bad("users_db must not be empty".into()));
     }
@@ -240,7 +249,6 @@ pub fn load(path: &Path) -> Result<Settings, String> {
 pub fn write_default(path: &Path) -> Result<(), String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
@@ -298,7 +306,10 @@ mod tests {
         assert_eq!(s.front_page_message, "Site Description Here");
         assert_eq!(s.session_ttl_secs / 86_400, 180);
         assert!(s.cookie_secure);
-        assert_eq!(s.monitor_addr, "127.0.0.1:8081".parse().unwrap());
+        assert_eq!(
+            s.monitor_addr,
+            crate::monitor::MonitorAddr::Unix(dir.join("monitor.sock"))
+        );
         assert_eq!(s.monitor_queue_len, 100);
         assert_eq!(s.max_header_size, 16384);
         assert_eq!(s.max_buf_size, 16384);
@@ -309,7 +320,6 @@ mod tests {
         assert!(err.contains("already exists"), "{err}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn write_default_creates_0600() {
         use std::os::unix::fs::PermissionsExt;
@@ -425,7 +435,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn upstream_unix_socket() {
         let s = load_str(&replace("upstream", "upstream = \"unix:/run/app.sock\"")).unwrap();
@@ -445,7 +454,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn monitor_addr_unix_socket() {
         let s = load_str(&replace(
@@ -458,10 +466,23 @@ mod tests {
             crate::monitor::MonitorAddr::Unix(Path::new("/run/wsb/monitor.sock").into())
         );
 
+        // A relative unix path resolves against the config file's dir.
+        let dir = temp_dir("relmon");
+        let path = dir.join(CONFIG_FILE);
+        std::fs::write(
+            &path,
+            replace("monitor_addr", "monitor_addr = \"unix:mon.sock\""),
+        )
+        .unwrap();
+        let s = load(&path).unwrap();
+        assert_eq!(
+            s.monitor_addr,
+            crate::monitor::MonitorAddr::Unix(dir.join("mon.sock"))
+        );
+
         for (line, needle) in [
-            ("monitor_addr = \"unix:\"", "unix:/absolute/path"),
-            ("monitor_addr = \"unix:rel/x.sock\"", "absolute"),
-            ("monitor_addr = \"unix://x\"", "unix:/absolute/path"),
+            ("monitor_addr = \"unix:\"", "requires a path"),
+            ("monitor_addr = \"unix://x\"", "unix:/path"),
             ("monitor_addr = \"not an addr\"", "monitor_addr"),
         ] {
             let err = load_str(&replace("monitor_addr", line)).unwrap_err();

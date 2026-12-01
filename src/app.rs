@@ -24,7 +24,7 @@ use crate::rate_limit::RATE_LIMIT_WINDOW;
 use crate::sessions::reload_sessions;
 use crate::state::{AppState, Config};
 use crate::util::{
-    LOGIN_PATH, LOGOUT_PATH, LogThrottle, client_key, edge_trusted, is_reserved_path,
+    LOGIN_PATH, LOGOUT_PATH, LockExt, LogThrottle, client_key, edge_trusted, is_reserved_path,
     plain_response, valid_host,
 };
 
@@ -142,7 +142,7 @@ pub(crate) struct PendingEvent {
 impl PendingEvent {
     /// Set the outcome recorded when the event is pushed.
     pub(crate) fn set(&self, kind: EventKind, status: u16, user: Option<String>) {
-        let mut ev = self.ev.lock().unwrap();
+        let mut ev = self.ev.lock_or_recover();
         ev.kind = kind;
         ev.status = status;
         ev.user = user;
@@ -310,7 +310,7 @@ fn spawn_purger(state: AppState) {
                 }
             }
             let now = Instant::now();
-            state.failures.lock().unwrap().retain(|_, v| {
+            state.failures.lock_or_recover().retain(|_, v| {
                 v.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
                 !v.is_empty()
             });

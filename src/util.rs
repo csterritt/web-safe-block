@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
@@ -14,17 +14,39 @@ use axum::response::{IntoResponse, Response};
 use subtle::ConstantTimeEq;
 
 pub const SESSION_COOKIE: &str = "wsb_session";
+/// Under `cookie_secure` the session cookie carries the `__Host-` prefix:
+/// browsers then require Secure, Path=/ and no Domain, which keeps a
+/// sibling subdomain from tossing a same-named cookie for our host
+/// (session fixation into the attacker's account). The prefix itself
+/// needs Secure, so the plain name stays when TLS is off.
+pub const HOST_SESSION_COOKIE: &str = "__Host-wsb_session";
+
+/// The configured session-cookie name.
+pub(crate) fn session_cookie_name(secure: bool) -> &'static str {
+    if secure {
+        HOST_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
+    }
+}
+
+/// Either session-cookie name, for defensive stripping/dropping paths
+/// that must match regardless of the configured one.
+fn is_session_cookie_name(name: &[u8]) -> bool {
+    name == SESSION_COOKIE.as_bytes() || name == HOST_SESSION_COOKIE.as_bytes()
+}
 pub const LOGIN_PATH: &str = "/__wsb/login";
 pub const LOGOUT_PATH: &str = "/__wsb/logout";
 /// The shared-secret header a CDN edge stamps on requests (Cloudflare
 /// Transform Rule) to prove they came through the edge. Never forwarded.
 pub const EDGE_AUTH_HEADER: &str = "x-wsb-edge-auth";
 
-/// Every `SESSION_COOKIE` token in the Cookie header(s), in order. Works on
-/// raw bytes like `strip_session_cookie` so a non-UTF-8 sibling cookie can
-/// never hide the session cookie; only values that are themselves valid
-/// UTF-8 are returned.
-pub(crate) fn session_tokens(headers: &HeaderMap) -> Vec<String> {
+/// Every `name` cookie token in the Cookie header(s), in order — only the
+/// configured name is honoured (a tossed cookie under the other name is
+/// ignored). Works on raw bytes like `strip_session_cookie` so a non-UTF-8
+/// sibling cookie can never hide the session cookie; only values that are
+/// themselves valid UTF-8 are returned.
+pub(crate) fn session_tokens(headers: &HeaderMap, name: &str) -> Vec<String> {
     let mut out = Vec::new();
     for hv in headers.get_all(header::COOKIE).iter() {
         for part in hv.as_bytes().split(|b| *b == b';') {
@@ -32,7 +54,7 @@ pub(crate) fn session_tokens(headers: &HeaderMap) -> Vec<String> {
             let Some(eq) = part.iter().position(|b| *b == b'=') else {
                 continue;
             };
-            if part[..eq].trim_ascii() != SESSION_COOKIE.as_bytes() {
+            if part[..eq].trim_ascii() != name.as_bytes() {
                 continue;
             }
             if let Ok(v) = std::str::from_utf8(part[eq + 1..].trim_ascii()) {
@@ -43,9 +65,11 @@ pub(crate) fn session_tokens(headers: &HeaderMap) -> Vec<String> {
     out
 }
 
-/// Remove `SESSION_COOKIE` from the Cookie header(s), rebuilding a single
-/// Cookie header (or removing it entirely if nothing remains). Works on raw
-/// bytes so a non-UTF-8 Cookie header keeps its other cookies.
+/// Remove either session-cookie name from the Cookie header(s),
+/// rebuilding a single Cookie header (or removing it entirely if nothing
+/// remains). Both names match regardless of configuration — a request
+/// must never carry either upstream. Works on raw bytes so a non-UTF-8
+/// Cookie header keeps its other cookies.
 pub(crate) fn strip_session_cookie(headers: &mut HeaderMap) {
     let mut remaining: Vec<Vec<u8>> = Vec::new();
     for hv in headers.get_all(header::COOKIE).iter() {
@@ -58,7 +82,7 @@ pub(crate) fn strip_session_cookie(headers: &mut HeaderMap) {
                 Some(eq) => part[..eq].trim_ascii(),
                 None => part,
             };
-            if name != SESSION_COOKIE.as_bytes() {
+            if !is_session_cookie_name(name) {
                 remaining.push(part.to_vec());
             }
         }
@@ -244,10 +268,11 @@ pub(crate) fn rewrite_cache_control(headers: &mut HeaderMap) {
     }
 }
 
-/// True if a Set-Cookie header value (raw bytes) sets the session cookie.
+/// True if a Set-Cookie header value (raw bytes) sets the session cookie
+/// under either name — upstream responses must never set either.
 pub(crate) fn sets_session_cookie(value: &[u8]) -> bool {
     match value.iter().position(|b| *b == b'=') {
-        Some(eq) => value[..eq].trim_ascii() == SESSION_COOKIE.as_bytes(),
+        Some(eq) => is_session_cookie_name(value[..eq].trim_ascii()),
         None => false,
     }
 }
@@ -319,9 +344,12 @@ pub(crate) fn plain_response(status: StatusCode, text: &'static str) -> Response
     resp
 }
 
+/// `__Host-` needs Secure, Path=/ and no Domain — exactly what is set
+/// here under `secure` (the name then carries the prefix).
 pub(crate) fn session_cookie_header(token: &str, ttl: Duration, secure: bool) -> String {
     let mut s = format!(
-        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
+        "{}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
+        session_cookie_name(secure),
         ttl.as_secs()
     );
     if secure {
@@ -331,7 +359,10 @@ pub(crate) fn session_cookie_header(token: &str, ttl: Duration, secure: bool) ->
 }
 
 pub(crate) fn clear_cookie_header(secure: bool) -> String {
-    let mut s = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    let mut s = format!(
+        "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+        session_cookie_name(secure)
+    );
     if secure {
         s.push_str("; Secure");
     }
@@ -597,6 +628,59 @@ pub(crate) fn valid_host(headers: &HeaderMap, uri: &Uri) -> bool {
     true
 }
 
+/// Format as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+pub(crate) fn rfc3339(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // Civil-from-days, H. Hinnant.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// `msg` prefixed with the UTC timestamp stamp used on every log line.
+fn stamp(t: SystemTime, msg: &str) -> String {
+    format!("{} {msg}", rfc3339(t))
+}
+
+/// One timestamped stderr line; write errors are ignored (logging must
+/// never take the server down).
+pub fn log_err(msg: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{}", stamp(SystemTime::now(), msg));
+}
+
+/// One timestamped stdout line; write errors are ignored.
+pub fn log_out(msg: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{}", stamp(SystemTime::now(), msg));
+}
+
+/// `Mutex::lock` that recovers a poisoned lock instead of panicking.
+/// Guarded state is plain maps/counters whose invariants hold between
+/// statements, so a panic elsewhere must not take the server down.
+pub(crate) trait LockExt<T> {
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockExt<T> for std::sync::Mutex<T> {
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Rate-limits repeated stderr lines: the first message prints, then at
 /// most one per interval, reporting how many similar ones were suppressed.
 pub(crate) struct LogThrottle {
@@ -615,7 +699,7 @@ impl LogThrottle {
     /// The line to print at `now`, or None if this call is suppressed. A
     /// line printed after a suppressed burst reports the count.
     fn line_at(&self, now: Instant, msg: &str) -> Option<String> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_or_recover();
         let (last, suppressed) = &mut *state;
         if let Some(t) = last
             && now.duration_since(*t) < self.interval
@@ -635,7 +719,7 @@ impl LogThrottle {
     /// Print `msg` to stderr, throttled.
     pub(crate) fn log(&self, msg: &str) {
         if let Some(line) = self.line_at(Instant::now(), msg) {
-            eprintln!("{line}");
+            log_err(&line);
         }
     }
 }
@@ -643,6 +727,19 @@ impl LogThrottle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc3339_cases() {
+        let at = |s| rfc3339(UNIX_EPOCH + Duration::from_secs(s));
+        assert_eq!(at(0), "1970-01-01T00:00:00Z");
+        assert_eq!(at(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(at(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(at(1_798_761_599), "2026-12-31T23:59:59Z");
+        assert_eq!(
+            stamp(UNIX_EPOCH + Duration::from_secs(1_700_000_000), "hello"),
+            "2023-11-14T22:13:20Z hello"
+        );
+    }
 
     fn headers_with_cookies(vals: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -688,10 +785,21 @@ mod tests {
     }
 
     #[test]
+    fn strip_both_cookie_names() {
+        // Both names strip regardless of which is configured.
+        let mut h = headers_with_cookies(&["__Host-wsb_session=abc; a=1; wsb_session=x"]);
+        strip_session_cookie(&mut h);
+        assert_eq!(h.get(header::COOKIE).unwrap(), "a=1");
+    }
+
+    #[test]
     fn keep_similarly_named_cookie() {
         let mut h = headers_with_cookies(&["wsb_session2=keep; wsb_session=drop"]);
         strip_session_cookie(&mut h);
         assert_eq!(h.get(header::COOKIE).unwrap(), "wsb_session2=keep");
+        let mut h = headers_with_cookies(&["Host-wsb_session=keep"]);
+        strip_session_cookie(&mut h);
+        assert_eq!(h.get(header::COOKIE).unwrap(), "Host-wsb_session=keep");
     }
 
     #[test]
@@ -720,18 +828,24 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_bytes(b"app=\xff; wsb_session=tok").unwrap(),
         );
-        assert_eq!(session_tokens(&h), ["tok"]);
+        assert_eq!(session_tokens(&h, SESSION_COOKIE), ["tok"]);
+        // Only the configured name is read: a tossed cookie under the
+        // other name yields nothing.
+        assert_eq!(
+            session_tokens(&h, HOST_SESSION_COOKIE),
+            Vec::<String>::new()
+        );
         // Several wsb_session cookies all come back, in order.
         let h = headers_with_cookies(&["a=1; wsb_session=x", "wsb_session=y; b=2"]);
-        assert_eq!(session_tokens(&h), ["x", "y"]);
+        assert_eq!(session_tokens(&h, SESSION_COOKIE), ["x", "y"]);
         // A non-UTF-8 value is skipped; name matching is on raw bytes.
         let mut h = HeaderMap::new();
         h.append(
             header::COOKIE,
             HeaderValue::from_bytes(b"wsb_session=\xff; wsb_session2=z; wsb_session=ok").unwrap(),
         );
-        assert_eq!(session_tokens(&h), ["ok"]);
-        assert!(session_tokens(&HeaderMap::new()).is_empty());
+        assert_eq!(session_tokens(&h, SESSION_COOKIE), ["ok"]);
+        assert!(session_tokens(&HeaderMap::new(), SESSION_COOKIE).is_empty());
     }
 
     #[test]
@@ -850,10 +964,28 @@ mod tests {
     }
 
     #[test]
+    fn session_cookie_headers_use_configured_name() {
+        let plain = session_cookie_header("tok", Duration::from_secs(60), false);
+        assert!(plain.starts_with("wsb_session=tok"), "{plain}");
+        assert!(!plain.contains("Secure"), "{plain}");
+        let host = session_cookie_header("tok", Duration::from_secs(60), true);
+        assert!(host.starts_with("__Host-wsb_session=tok"), "{host}");
+        assert!(host.contains("Secure"), "{host}");
+        // `__Host-` forbids a Domain attribute on the cookie that sets it.
+        assert!(!host.contains("Domain"), "{host}");
+        assert!(host.contains("Path=/"), "{host}");
+        assert!(clear_cookie_header(true).starts_with("__Host-wsb_session="));
+        assert!(clear_cookie_header(false).starts_with("wsb_session="));
+    }
+
+    #[test]
     fn set_cookie_name_matching() {
+        // Upstream Set-Cookie for either session name is dropped.
         assert!(sets_session_cookie(b"wsb_session=x; Path=/"));
+        assert!(sets_session_cookie(b"__Host-wsb_session=x; Path=/"));
         assert!(sets_session_cookie(b" wsb_session =x"));
         assert!(!sets_session_cookie(b"wsb_session2=x"));
+        assert!(!sets_session_cookie(b"Host-wsb_session=x"));
         // Non-UTF-8 (obs-text) bytes in the value do not hide the name.
         assert!(sets_session_cookie(b"wsb_session=x; a=\xff"));
         assert!(!sets_session_cookie(b"other=\xff"));

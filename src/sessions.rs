@@ -13,7 +13,7 @@ use rand::Rng;
 use sha2::{Digest, Sha256};
 
 use crate::state::{AppState, Limits};
-use crate::util::{LogThrottle, session_tokens, to_hex};
+use crate::util::{LockExt, LogThrottle, session_cookie_name, session_tokens, to_hex};
 
 pub(crate) struct Session {
     pub expires: SystemTime,
@@ -36,13 +36,14 @@ pub(crate) fn hash_token(token: &str) -> String {
     to_hex(&Sha256::digest(token.as_bytes()))
 }
 
-/// SHA-256 hashes of the request's `wsb_session` cookies that could be
-/// minted tokens: only 64 lowercase-hex bytes can be a minted token (see
+/// SHA-256 hashes of the request's session cookies that could be minted
+/// tokens: only 64 lowercase-hex bytes can be a minted token (see
 /// `new_token`); every other attacker-controlled value is knowably invalid
-/// and is neither hashed nor looked up. Hashing also happens outside any
-/// lock so malformed cookies can't hold it.
-pub(crate) fn minted_token_hashes(headers: &HeaderMap) -> Vec<String> {
-    session_tokens(headers)
+/// and is neither hashed nor looked up. Only the configured cookie name
+/// is read — a tossed cookie under the other name is ignored. Hashing
+/// also happens outside any lock so malformed cookies can't hold it.
+pub(crate) fn minted_token_hashes(headers: &HeaderMap, name: &str) -> Vec<String> {
+    session_tokens(headers, name)
         .into_iter()
         .filter(|t| t.len() == 64 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .map(|t| hash_token(&t))
@@ -50,15 +51,16 @@ pub(crate) fn minted_token_hashes(headers: &HeaderMap) -> Vec<String> {
 }
 
 /// The user name of a valid, unexpired session, if the request has one.
-/// Every `wsb_session` cookie is checked: the first that resolves wins
-/// (a path-scoped cookie may shadow the real one). Expired ones seen on
-/// the way are dropped lazily.
+/// Every session cookie under the configured name is checked: the first
+/// that resolves wins (a path-scoped cookie may shadow the real one).
+/// Expired ones seen on the way are dropped lazily.
 pub(crate) fn valid_session(state: &AppState, headers: &HeaderMap) -> Option<String> {
-    let keys: Vec<String> = minted_token_hashes(headers);
+    let keys: Vec<String> =
+        minted_token_hashes(headers, session_cookie_name(state.config.cookie_secure));
     if keys.is_empty() {
         return None;
     }
-    let mut sessions = state.sessions.lock().unwrap();
+    let mut sessions = state.sessions.lock_or_recover();
     let now = SystemTime::now();
     for key in keys {
         match sessions.get(&key) {
@@ -146,6 +148,7 @@ pub(crate) fn insert_session(
 }
 
 static EXPIRED_DELETE_FAILED: LogThrottle = LogThrottle::new(std::time::Duration::from_secs(10));
+static CAP_DELETE_FAILED: LogThrottle = LogThrottle::new(std::time::Duration::from_secs(10));
 
 /// Drop expired rows in the database, then rebuild the in-memory map from
 /// whatever rows remain. Picks up removals made by other processes (such as
@@ -162,8 +165,7 @@ pub(crate) fn reload_sessions(state: &AppState) -> rusqlite::Result<i64> {
     }
     let stored = state.config.users.load_sessions(now)?;
     let mut max_created = 0i64;
-    let mut sessions = state.sessions.lock().unwrap();
-    sessions.clear();
+    let mut sessions = HashMap::new();
     for s in stored {
         max_created = max_created.max(s.created);
         sessions.insert(
@@ -175,6 +177,50 @@ pub(crate) fn reload_sessions(state: &AppState) -> rusqlite::Result<i64> {
             },
         );
     }
+    // The caps apply on reload too: another process (or an older binary)
+    // may have written more rows than the limits allow. Per user keep the
+    // newest `max_sessions_per_user` by (created, cookie_string), then
+    // globally the newest `max_sessions`. Dropped rows are deleted from
+    // the table; a failed delete still leaves them out of the map, and
+    // the next reload retries.
+    let limits = &state.config.limits;
+    let mut dropped: Vec<String> = Vec::new();
+    let mut by_user: HashMap<&str, Vec<&String>> = HashMap::new();
+    for (k, s) in sessions.iter() {
+        by_user.entry(s.user.as_str()).or_default().push(k);
+    }
+    for keys in by_user.values() {
+        let mut keys = keys.clone();
+        keys.sort_by(|a, b| {
+            (sessions[b.as_str()].created, b.as_str())
+                .cmp(&(sessions[a.as_str()].created, a.as_str()))
+        });
+        dropped.extend(keys.into_iter().skip(limits.max_sessions_per_user).cloned());
+    }
+    let gone: HashSet<&str> = dropped.iter().map(String::as_str).collect();
+    let mut rest: Vec<String> = sessions
+        .keys()
+        .filter(|k| !gone.contains(k.as_str()))
+        .cloned()
+        .collect();
+    rest.sort_by(|a, b| {
+        (sessions[a.as_str()].created, a.as_str()).cmp(&(sessions[b.as_str()].created, b.as_str()))
+    });
+    let excess = rest.len().saturating_sub(limits.max_sessions);
+    dropped.extend(rest.into_iter().take(excess));
+    for k in &dropped {
+        sessions.remove(k);
+    }
+    // The delete runs before the map lock is taken so a slow database
+    // never blocks valid_session.
+    if !dropped.is_empty()
+        && let Err(e) = state.config.users.delete_sessions(&dropped)
+    {
+        CAP_DELETE_FAILED.log(&format!(
+            "web-safe-block: capped-session delete failed: {e}"
+        ));
+    }
+    *state.sessions.lock_or_recover() = sessions;
     Ok(max_created)
 }
 
@@ -295,5 +341,155 @@ mod tests {
         assert_eq!(valid_session(&state, &cookie(&format!("{token}0"))), None);
         assert_eq!(valid_session(&state, &cookie(&"a".repeat(4096))), None);
         assert_eq!(valid_session(&state, &cookie("short")), None);
+    }
+
+    /// Only the configured cookie name resolves: under `cookie_secure`
+    /// that is `__Host-wsb_session`, so a plain `wsb_session` tossed by a
+    /// sibling subdomain (carrying a valid stolen token) is ignored; with
+    /// TLS off the plain name resolves and the prefixed one is ignored.
+    #[test]
+    fn cookie_name_follows_cookie_secure() {
+        use axum::http::{HeaderValue, header};
+        let cookie = |name: &str, v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{name}={v}")).unwrap(),
+            );
+            h
+        };
+        let token = new_token();
+        for secure in [true, false] {
+            let dir = crate::test_support::TempDir::new("cname");
+            let state = state_with_db(&dir, Limits::default(), secure);
+            state
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(hash_token(&token), session("alice", 600, 1));
+            let (configured, tossed) = if secure {
+                ("__Host-wsb_session", "wsb_session")
+            } else {
+                ("wsb_session", "__Host-wsb_session")
+            };
+            assert_eq!(
+                valid_session(&state, &cookie(configured, &token)),
+                Some("alice".to_string()),
+                "secure={secure}"
+            );
+            assert_eq!(
+                valid_session(&state, &cookie(tossed, &token)),
+                None,
+                "tossed {tossed} ignored (secure={secure})"
+            );
+        }
+    }
+
+    /// `AppState` over a fresh users.db with alice and bob and the given
+    /// session limits; `secure` sets `cookie_secure`.
+    fn state_with_db(dir: &crate::test_support::TempDir, limits: Limits, secure: bool) -> AppState {
+        let path = dir.join(crate::users::DB_FILE);
+        let conn = crate::users::open_for_add(&path).unwrap();
+        crate::users::add_users(
+            &conn,
+            "alice Correct-Horse-Battery-42\nbob Another Fine Phrase 77!\n".as_bytes(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        drop(conn);
+        let config = crate::state::Config {
+            users: std::sync::Arc::new(crate::users::UserStore::open(&path).unwrap()),
+            upstream: "http://127.0.0.1:1".parse().unwrap(),
+            front_page_message: String::new(),
+            session_ttl: Duration::from_secs(600),
+            cookie_secure: secure,
+            fail_delay: Duration::ZERO,
+            limits,
+            hash_slot: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            edge_secret: None,
+        };
+        AppState::new(
+            config,
+            std::sync::Arc::new(crate::monitor::EventQueue::new(10)),
+        )
+    }
+
+    fn save(state: &AppState, cookie: &str, user: &str, created: i64) {
+        state
+            .config
+            .users
+            .save_session(
+                &crate::users::StoredSession {
+                    cookie_string: cookie.to_string(),
+                    user_name: user.to_string(),
+                    expires: SystemTime::now() + Duration::from_secs(600),
+                    created,
+                },
+                &[],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn reload_enforces_session_caps() {
+        // Per-user cap: alice's two oldest rows are dropped, bob's survives.
+        let dir = crate::test_support::TempDir::new("caps");
+        let state = state_with_db(
+            &dir,
+            Limits {
+                max_sessions: 3,
+                max_sessions_per_user: 2,
+                ..Limits::default()
+            },
+            false,
+        );
+        for i in 0..4 {
+            save(&state, &format!("c{i}"), "alice", i);
+        }
+        save(&state, "b0", "bob", 10);
+        assert_eq!(reload_sessions(&state).unwrap(), 10);
+        {
+            let map = state.sessions.lock().unwrap();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            assert_eq!(keys, ["b0", "c2", "c3"]);
+        }
+        assert_eq!(
+            state
+                .config
+                .users
+                .load_sessions(SystemTime::now())
+                .unwrap()
+                .len(),
+            3,
+            "dropped rows deleted from the table"
+        );
+
+        // Global cap over the same db: the two globally-oldest go.
+        let state = state_with_db(
+            &dir,
+            Limits {
+                max_sessions: 1,
+                max_sessions_per_user: 3,
+                ..Limits::default()
+            },
+            false,
+        );
+        assert_eq!(reload_sessions(&state).unwrap(), 10);
+        {
+            let map = state.sessions.lock().unwrap();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            assert_eq!(keys, ["b0"], "only the globally-newest survives");
+        }
+        assert_eq!(
+            state
+                .config
+                .users
+                .load_sessions(SystemTime::now())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

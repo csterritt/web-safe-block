@@ -21,7 +21,6 @@ fn cli_usage() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
     }
     // A non-UTF-8 argument exits 2 with usage — no panic on args().
-    #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
         let out = bin()
@@ -286,7 +285,6 @@ fn cli_list_users() {
 
 /// A users_db path that is a dangling symlink is never followed: SQLite
 /// would otherwise create the uncontrolled target.
-#[cfg(unix)]
 #[test]
 fn cli_dangling_symlink_users_db() {
     let dir = config_dir();
@@ -299,7 +297,6 @@ fn cli_dangling_symlink_users_db() {
     assert!(!target.exists(), "symlink target must not be created");
 }
 
-#[cfg(unix)]
 #[test]
 fn cli_db_file_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -340,7 +337,6 @@ fn cli_db_file_permissions() {
 
 /// write-config creates config.toml 0600 even under a permissive umask,
 /// and a looser config warns on every command that loads it.
-#[cfg(unix)]
 #[test]
 fn cli_config_file_permissions() {
     use std::os::unix::fs::PermissionsExt;

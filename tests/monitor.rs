@@ -245,7 +245,12 @@ fn cli_tcp_monitor_passphrase() {
             .status
             .success()
     );
-    // The default config's monitor is TCP: serve refuses without the file.
+    // A TCP monitor needs a pass phrase: serve refuses without the file.
+    edit_config(
+        &dir.join("config.toml"),
+        "monitor_addr",
+        "monitor_addr = \"127.0.0.1:0\"",
+    );
     let out = bin().arg("serve").current_dir(&dir).output().unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -266,11 +271,6 @@ fn cli_tcp_monitor_passphrase() {
     assert!(out.status.success(), "{out:?}");
     assert!(dir.join("monitor-passphrase").exists());
 
-    edit_config(
-        &dir.join("config.toml"),
-        "monitor_addr",
-        "monitor_addr = \"127.0.0.1:0\"",
-    );
     edit_config(
         &dir.join("config.toml"),
         "listen_addr",
@@ -306,7 +306,6 @@ fn cli_tcp_monitor_passphrase() {
 
 /// serve under `umask 000` still creates the monitor unix socket with mode
 /// 0600, and a client can connect and read it.
-#[cfg(unix)]
 #[test]
 fn cli_unix_monitor_socket() {
     use std::io::BufReader;
@@ -369,4 +368,135 @@ fn cli_unix_monitor_socket() {
     }
     assert!(!sock.exists(), "socket left behind after SIGTERM");
     assert!(!dir.join(".m.sock").exists(), "lock directory left behind");
+}
+
+/// `web-safe-block monitor` on the default unix socket: with no pass
+/// phrase it streams daily_counts directly.
+#[test]
+fn cli_monitor_unix_streams() {
+    use std::io::BufReader;
+    let dir = config_dir();
+    assert!(
+        run_add_user(&dir, "alice Correct-Horse-Battery-42\n")
+            .status
+            .success()
+    );
+    edit_config(
+        &dir.join("config.toml"),
+        "listen_addr",
+        "listen_addr = \"127.0.0.1:0\"",
+    );
+    let sock = dir.join("monitor.sock");
+    let mut serve = bin()
+        .arg("serve")
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "monitor socket never appeared"
+        );
+        assert!(serve.try_wait().unwrap().is_none(), "serve exited early");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut m = bin()
+        .arg("monitor")
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(m.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("\"daily_counts\""), "{line}");
+    m.kill().unwrap();
+    m.wait().unwrap();
+    serve.kill().unwrap();
+    serve.wait().unwrap();
+}
+
+/// With a `monitor-passphrase` file the unix socket asks for the phrase
+/// too: a wrong one exits 1 with the auth error on stderr, the right one
+/// on piped stdin (non-TTY) gets the stream.
+#[test]
+fn cli_monitor_unix_auth() {
+    use std::io::BufReader;
+    let dir = config_dir();
+    assert!(
+        run_add_user(&dir, "alice Correct-Horse-Battery-42\n")
+            .status
+            .success()
+    );
+    let out = run_set_monitor_passphrase(&dir, &format!("{MONITOR_PHRASE}\n"));
+    assert!(out.status.success(), "{out:?}");
+    edit_config(
+        &dir.join("config.toml"),
+        "listen_addr",
+        "listen_addr = \"127.0.0.1:0\"",
+    );
+    let sock = dir.join("monitor.sock");
+    let mut serve = bin()
+        .arg("serve")
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "monitor socket never appeared"
+        );
+        assert!(serve.try_wait().unwrap().is_none(), "serve exited early");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut m = bin()
+        .arg("monitor")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    m.stdin
+        .take()
+        .unwrap()
+        .write_all(b"a wrong phrase 000?\n")
+        .unwrap();
+    let out = m.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("authentication failed"), "{stderr}");
+
+    let mut m = bin()
+        .arg("monitor")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    m.stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{MONITOR_PHRASE}\n").as_bytes())
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(m.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("\"daily_counts\""), "{line}");
+    m.kill().unwrap();
+    m.wait().unwrap();
+    serve.kill().unwrap();
+    serve.wait().unwrap();
 }

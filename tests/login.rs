@@ -65,7 +65,7 @@ async fn rate_limit() {
 #[tokio::test]
 async fn edge_secret_gates_and_trusts_cf_ip() {
     let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
-    let db = user_db();
+    let (_dir, db) = user_db();
     let secret = "e".repeat(40);
     let (proxy, monitor_addr, _serve) = spawn_proxy_serve(
         &upstream,
@@ -75,6 +75,7 @@ async fn edge_secret_gates_and_trusts_cf_ip() {
         Some(secret.clone()),
         Arc::new(tokio::sync::Mutex::new(())),
         std::future::pending(),
+        None,
     )
     .await;
     let base = format!("http://{proxy}");
@@ -328,7 +329,8 @@ async fn rate_limit_is_atomic() {
 #[tokio::test]
 async fn successful_login_does_not_reset_failures() {
     let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
-    let db = temp_dir().join(users::DB_FILE);
+    let _dir = temp_dir();
+    let db = _dir.join(users::DB_FILE);
     let conn = users::open_for_add(&db).unwrap();
     users::add_users(
         &conn,
@@ -543,7 +545,7 @@ async fn login_waiters_saturated_is_busy() {
         max_login_waiters: 1,
         ..Limits::default()
     };
-    let db = user_db();
+    let (_dir, db) = user_db();
     let (proxy, _monitor_addr, _serve) = spawn_proxy_serve(
         &upstream,
         10,
@@ -552,6 +554,7 @@ async fn login_waiters_saturated_is_busy() {
         None,
         hash_slot.clone(),
         std::future::pending(),
+        None,
     )
     .await;
     let _held = hash_slot.lock().await;

@@ -17,7 +17,6 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use crate::monitor::EventQueue;
 use crate::sessions::Session;
 use crate::settings::Settings;
-#[cfg(unix)]
 use crate::upstream::UnixConnector;
 use crate::upstream::Upstream;
 use crate::users::UserStore;
@@ -177,7 +176,6 @@ pub(crate) struct AppState {
 #[derive(Clone)]
 pub(crate) enum UpstreamClient {
     Tcp(Client<HttpConnector, Body>),
-    #[cfg(unix)]
     Unix(Client<UnixConnector, Body>),
 }
 
@@ -185,7 +183,6 @@ impl UpstreamClient {
     pub(crate) fn request(&self, req: Request<Body>) -> ResponseFuture {
         match self {
             UpstreamClient::Tcp(c) => c.request(req),
-            #[cfg(unix)]
             UpstreamClient::Unix(c) => c.request(req),
         }
     }
@@ -211,7 +208,6 @@ impl AppState {
                 connector.set_connect_timeout(Some(config.limits.upstream_connect_timeout));
                 UpstreamClient::Tcp(builder().build(connector))
             }
-            #[cfg(unix)]
             Upstream::Unix(path) => {
                 let connector =
                     UnixConnector::new(path.clone(), config.limits.upstream_connect_timeout);

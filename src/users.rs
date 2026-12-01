@@ -14,9 +14,12 @@ use rusqlite::{
 };
 use subtle::ConstantTimeEq;
 
-use crate::util::to_hex;
+use crate::util::{LockExt, to_hex};
 
 pub const DB_FILE: &str = "users.db";
+
+/// `PRAGMA user_version` stamped at creation; any other value is rejected.
+const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS users (
     user_name   TEXT    NOT NULL UNIQUE COLLATE NOCASE,
@@ -49,10 +52,12 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Foreign keys and every table the file should have. The busy timeout is
-/// already set per connection by `open`.
+/// Foreign keys, every table the file should have, and the schema-version
+/// stamp. The busy timeout is already set per connection by `open`.
 fn init(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(&format!("PRAGMA foreign_keys = ON;\n{SCHEMA}"))
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = ON;\n{SCHEMA};\nPRAGMA user_version = {SCHEMA_VERSION}"
+    ))
 }
 
 /// True for sqlite's "no such table" error (vs. locking or corruption).
@@ -65,11 +70,22 @@ fn unix_secs(t: SystemTime) -> i64 {
 }
 
 /// Remove all whitespace and lower-case the phrase.
-pub fn normalize_phrase(s: &str) -> String {
-    s.chars()
+pub fn normalize_phrase(s: &str) -> zeroize::Zeroizing<String> {
+    // Exact capacity: `to_lowercase` can expand, so a growing String
+    // would leave an unzeroized copy of the phrase on the heap.
+    let capacity: usize = s
+        .chars()
         .filter(|c| !c.is_whitespace())
         .flat_map(char::to_lowercase)
-        .collect()
+        .map(char::len_utf8)
+        .sum();
+    let mut out = zeroize::Zeroizing::new(String::with_capacity(capacity));
+    out.extend(
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase),
+    );
+    out
 }
 
 pub const MIN_PHRASE_CHARS: usize = 20;
@@ -126,7 +142,7 @@ pub fn hash_phrase(salt: &str, phrase: &str) -> Result<String, argon2::Error> {
     .expect("fixed argon2 parameters are valid");
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; ARGON2_OUT_LEN];
-    let normalized = zeroize::Zeroizing::new(normalize_phrase(phrase));
+    let normalized = normalize_phrase(phrase);
     argon2.hash_password_into(normalized.as_bytes(), salt.as_bytes(), &mut out)?;
     Ok(to_hex(&out))
 }
@@ -141,25 +157,6 @@ pub fn verify_phrase(salt: &str, phrase: &str, expected_hex: &str) -> Result<boo
 /// `name` as a double-quoted SQL identifier (PRAGMAs take no bind params).
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// True if the file's schema (as read by `table_info`) predates the
-/// current one (a `users` table without `salt`, or a `sessions` table
-/// without `created`) and cannot be migrated.
-fn stale_schema(users: &[(String, String, bool)], sessions: &[(String, String, bool)]) -> bool {
-    if !users.is_empty() && !users.iter().any(|(c, _, _)| c == "salt") {
-        return true;
-    }
-    !sessions.is_empty() && !sessions.iter().any(|(c, _, _)| c == "created")
-}
-
-fn stale_schema_err(path: &Path) -> String {
-    format!(
-        "{} predates the current schema (per-user salts, session creation stamps); stop serve, move users.db together with \
-         users.db-wal and users.db-shm aside, and re-add users with: \
-         web-safe-block add-user < users.txt",
-        path.display()
-    )
 }
 
 /// Column metadata as read by `table_info`: (name, declared type, NOT NULL).
@@ -321,7 +318,6 @@ fn schema_problem(
 
 /// Create an empty db file mode 0600 so SQLite opens it owner-only;
 /// SQLite's unix VFS gives -wal/-shm files the db file's permissions.
-#[cfg(unix)]
 fn create_private_db(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     match std::fs::OpenOptions::new()
@@ -334,11 +330,6 @@ fn create_private_db(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(format!("cannot create {}: {e}", path.display())),
     }
-}
-
-#[cfg(not(unix))]
-fn create_private_db(_path: &Path) -> Result<(), String> {
-    Ok(())
 }
 
 /// `path` with a SQLite sidecar suffix appended (`-wal`, `-shm`).
@@ -359,7 +350,6 @@ fn db_files(path: &Path) -> [PathBuf; 3] {
 
 /// The existing files among `paths` that are accessible to group/other
 /// users, with each file's mode (stat'ed once here).
-#[cfg(unix)]
 fn exposed_files(paths: &[PathBuf]) -> Vec<(PathBuf, u32)> {
     use std::os::unix::fs::PermissionsExt;
     paths
@@ -373,14 +363,12 @@ fn exposed_files(paths: &[PathBuf]) -> Vec<(PathBuf, u32)> {
 
 /// Warn (never chmod) if an existing db or its WAL sidecars are accessible
 /// to group/other users.
-#[cfg(unix)]
 pub(crate) fn warn_if_exposed(path: &Path) {
     warn_if_files_exposed(&db_files(path));
 }
 
 /// Warn (never chmod) on every existing file in `paths` that is accessible
 /// to group/other users.
-#[cfg(unix)]
 pub(crate) fn warn_if_files_exposed(paths: &[PathBuf]) {
     let exposed = exposed_files(paths);
     if exposed.is_empty() {
@@ -394,18 +382,12 @@ pub(crate) fn warn_if_files_exposed(paths: &[PathBuf]) {
         .iter()
         .map(|(p, _)| p.display().to_string())
         .collect();
-    eprintln!(
+    crate::util::log_err(&format!(
         "web-safe-block: warning: {} accessible to other users; run: chmod 600 {}",
         files.join(", "),
         paths.join(" ")
-    );
+    ));
 }
-
-#[cfg(not(unix))]
-pub(crate) fn warn_if_exposed(_path: &Path) {}
-
-#[cfg(not(unix))]
-pub(crate) fn warn_if_files_exposed(_paths: &[PathBuf]) {}
 
 enum OpenKind {
     /// `add-user`: create the file if missing; no users table required.
@@ -470,8 +452,18 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
     };
     let users_info = table_info(&conn, "users").map_err(cannot_open)?;
     let sessions_info = table_info(&conn, "sessions").map_err(cannot_open)?;
-    if stale_schema(&users_info, &sessions_info) {
-        return Err(stale_schema_err(path));
+    if !users_info.is_empty() {
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(cannot_open)?;
+        if version != SCHEMA_VERSION {
+            return Err(format!(
+                "{} has schema version {version}, expected {SCHEMA_VERSION}; stop serve, move users.db together with \
+                 users.db-wal and users.db-shm aside, and re-add users with: \
+                 web-safe-block add-user < users.txt",
+                path.display()
+            ));
+        }
     }
     if let Some(what) = schema_problem(&conn, &users_info, &sessions_info).map_err(cannot_open)? {
         return Err(format!(
@@ -824,8 +816,7 @@ impl UserStore {
     /// Every session whose expiry is still in the future.
     pub fn load_sessions(&self, now: SystemTime) -> rusqlite::Result<Vec<StoredSession>> {
         self.conn
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .prepare(
                 "SELECT cookie_string, user_name, timestamp, created FROM sessions \
                  WHERE timestamp > ?1",
@@ -860,7 +851,7 @@ impl UserStore {
 
     /// Insert `new` and delete each `removed` cookie string, in one transaction.
     pub fn save_session(&self, new: &StoredSession, removed: &[String]) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock_or_recover();
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         for cookie in removed {
             tx.execute("DELETE FROM sessions WHERE cookie_string = ?1", [cookie])?;
@@ -880,7 +871,7 @@ impl UserStore {
 
     /// Delete the sessions with these cookie strings, in one transaction.
     pub fn delete_sessions(&self, cookie_strings: &[String]) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock_or_recover();
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         for cookie in cookie_strings {
             tx.execute("DELETE FROM sessions WHERE cookie_string = ?1", [cookie])?;
@@ -891,7 +882,7 @@ impl UserStore {
     /// Delete sessions at or past their expiry; returns how many were removed.
     /// Checks first so an all-live database takes no write lock at all.
     pub fn delete_expired_sessions(&self, now: SystemTime) -> rusqlite::Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock_or_recover();
         let any: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions WHERE timestamp <= ?1)",
             [unix_secs(now)],
@@ -912,8 +903,7 @@ impl UserStore {
     pub fn lookup(&self, user_name: &str, phrase: &str) -> rusqlite::Result<Option<User>> {
         let row = self
             .conn
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .query_row(
                 "SELECT user_name, salt, pass_phrase, is_admin FROM users \
                  WHERE user_name = ?1",
@@ -966,20 +956,13 @@ mod tests {
         conn
     }
 
-    fn has_table(conn: &Connection, name: &str) -> bool {
-        conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [name],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap()
-            > 0
-    }
-
     #[test]
     fn normalize_cases() {
-        assert_eq!(normalize_phrase("  Open  Sesame\t\n"), "opensesame");
-        assert_eq!(normalize_phrase("ÄBC d"), "äbcd");
+        assert_eq!(
+            normalize_phrase("  Open  Sesame\t\n").as_str(),
+            "opensesame"
+        );
+        assert_eq!(normalize_phrase("ÄBC d").as_str(), "äbcd");
     }
 
     #[test]
@@ -1417,61 +1400,44 @@ mod tests {
         drop(conn);
     }
 
-    #[test]
-    fn old_database_without_salts_rejected() {
-        const OLD_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS users (
-            user_name   TEXT    NOT NULL UNIQUE,
-            pass_phrase TEXT    NOT NULL UNIQUE,
-            is_admin    BOOLEAN NOT NULL
-        )";
-        let dir = TempDir::new("old");
+    /// A versioned db: `ddl` creates users+sessions, `v` is the stored
+    /// PRAGMA user_version.
+    fn versioned_db(ddl: &str, v: i64) -> (TempDir, PathBuf) {
+        let dir = TempDir::new("ver");
         let path = dir.join(DB_FILE);
-
-        // A database from before per-user salts existed cannot be migrated.
         let conn = Connection::open(&path).unwrap();
-        conn.execute(OLD_SCHEMA, []).unwrap();
-        conn.execute(
-            "INSERT INTO users (user_name, pass_phrase, is_admin) VALUES ('alice', 'h', 0)",
-            [],
-        )
-        .unwrap();
+        conn.execute_batch(&format!("{ddl}; PRAGMA user_version = {v}"))
+            .unwrap();
         drop(conn);
-
-        for err in [
-            open_for_add(&path).map(|_| ()).unwrap_err(),
-            open_for_remove(&path).map(|_| ()).unwrap_err(),
-            UserStore::open(&path).map(|_| ()).unwrap_err(),
-        ] {
-            assert!(err.contains("predates the current schema"), "{err}");
-            assert!(err.contains("add-user < users.txt"), "{err}");
-        }
-
-        // The database is left untouched: not even a WAL conversion.
-        let conn = Connection::open(&path).unwrap();
-        let mode: String = conn
-            .pragma_query_value(None, "journal_mode", |r| r.get(0))
-            .unwrap();
-        assert_eq!(mode.to_lowercase(), "delete");
-        assert!(!Path::new(&format!("{}-wal", path.display())).exists());
-        assert!(!Path::new(&format!("{}-shm", path.display())).exists());
-        assert!(!has_table(&conn, "sessions"));
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
+        (dir, path)
     }
 
     #[test]
-    fn old_sessions_table_without_created_rejected() {
-        const OLD_SESSIONS: &str = "CREATE TABLE sessions (
-            user_name     TEXT    NOT NULL,
-            cookie_string TEXT    NOT NULL UNIQUE,
-            timestamp     INTEGER NOT NULL
-        )";
-        let dir = TempDir::new("oldsess");
-        let path = dir.join(DB_FILE);
+    fn wrong_schema_version_rejected() {
+        for v in [0, 2] {
+            let (_dir, path) = versioned_db(VALID_USERS, v);
+            for err in [
+                open_for_add(&path).map(|_| ()).unwrap_err(),
+                open_for_remove(&path).map(|_| ()).unwrap_err(),
+                open_read_only(&path).map(|_| ()).unwrap_err(),
+                UserStore::open(&path).map(|_| ()).unwrap_err(),
+            ] {
+                assert!(
+                    err.contains(&format!("schema version {v}, expected {SCHEMA_VERSION}")),
+                    "{err}"
+                );
+                assert!(err.contains("add-user < users.txt"), "{err}");
+            }
+            // A rejected db is never converted to WAL.
+            assert!(!Path::new(&format!("{}-wal", path.display())).exists());
+            assert!(!Path::new(&format!("{}-shm", path.display())).exists());
+        }
+    }
 
-        // A current users table but a sessions table without `created`.
+    #[test]
+    fn fresh_db_is_stamped_and_reopened() {
+        let dir = TempDir::new("fresh");
+        let path = dir.join(DB_FILE);
         let conn = open_for_add(&path).unwrap();
         add_users(
             &conn,
@@ -1479,17 +1445,16 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap();
-        conn.execute("DROP TABLE sessions", []).unwrap();
-        conn.execute(OLD_SESSIONS, []).unwrap();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
         drop(conn);
-
-        for err in [
-            open_for_add(&path).map(|_| ()).unwrap_err(),
-            open_for_remove(&path).map(|_| ()).unwrap_err(),
-            UserStore::open(&path).map(|_| ()).unwrap_err(),
-        ] {
-            assert!(err.contains("predates the current schema"), "{err}");
-        }
+        // A version-1 db opens read-only and read-write.
+        let conn = open_read_only(&path).unwrap();
+        assert_eq!(list_users(&conn).unwrap().len(), 1);
+        drop(conn);
+        open_for_remove(&path).unwrap();
     }
 
     /// Build a db file with `ddl` in a fresh temp dir; return (dir, path).
@@ -1498,7 +1463,8 @@ mod tests {
         let dir = TempDir::new("schema");
         let path = dir.join(DB_FILE);
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(ddl).unwrap();
+        conn.execute_batch(&format!("{ddl}; PRAGMA user_version = {SCHEMA_VERSION}"))
+            .unwrap();
         drop(conn);
         (dir, path)
     }
@@ -1832,7 +1798,6 @@ mod tests {
         assert_eq!(mode.to_lowercase(), "wal");
     }
 
-    #[cfg(unix)]
     #[test]
     fn exposed_files_includes_wal_sidecars() {
         use std::os::unix::fs::PermissionsExt;

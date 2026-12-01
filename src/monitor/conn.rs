@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::monitor_auth::{MONITOR_AUTH_FAILURE_WINDOW, MonitorAuth};
 use crate::rate_limit::GlobalReserve;
-use crate::util::LogThrottle;
+use crate::util::{LogThrottle, log_err, rfc3339};
 
-use super::daily::{RETAINED_DAYS, rfc3339};
+use super::daily::RETAINED_DAYS;
 use super::queue::MAX_BATCH;
 use super::{EventQueue, MonitorListener, MonitorStream};
 
@@ -240,16 +240,16 @@ fn authenticate(
     let reserved = match auth.reserve_failure() {
         GlobalReserve::Reserved(t) => t,
         GlobalReserve::Recovered(t) => {
-            eprintln!("web-safe-block: monitor failure budget recovered");
+            log_err("web-safe-block: monitor failure budget recovered");
             t
         }
         refused => {
             if matches!(refused, GlobalReserve::NewlyExhausted) {
-                eprintln!(
+                log_err(&format!(
                     "web-safe-block: warning: monitor failure budget exhausted ({} failures in {}s); logins are refused until it recovers",
                     auth.max_failures,
                     MONITOR_AUTH_FAILURE_WINDOW.as_secs()
-                );
+                ));
             }
             return refuse(stream, auth, events, TOO_MANY_LOGINS_MESSAGE);
         }

@@ -55,7 +55,7 @@ async fn per_user_session_cap() {
 #[tokio::test]
 async fn sessions_survive_restart() {
     let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
-    let db = user_db();
+    let (_dir, db) = user_db();
     let (proxy, _) = spawn_proxy_on_db(&upstream, 100, Limits::default(), &db).await;
     let client = client();
     let token = login_token(&client, &format!("http://{proxy}")).await;

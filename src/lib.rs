@@ -2,6 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#[cfg(not(unix))]
+compile_error!("web-safe-block supports Unix (Linux, macOS) only");
+
 mod app;
 mod auth;
 mod proxy;
@@ -23,3 +26,4 @@ pub use app::build_router;
 pub use server::serve;
 pub use state::{Config, Limits};
 pub use upstream::Upstream;
+pub use util::{log_err, log_out};

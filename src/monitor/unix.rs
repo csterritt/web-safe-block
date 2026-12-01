@@ -5,18 +5,15 @@
 //! The unix-domain monitor socket: exclusive bind via a private lock
 //! directory, live-socket probing, and a guard that unlinks on drop.
 
-#[cfg(unix)]
 use std::io::{self, ErrorKind};
-#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::time::Duration;
+
+use crate::util::log_err;
 
 use super::{MonitorGuard, UnixMonitorListener};
 
-#[cfg(unix)]
 #[derive(Debug)]
 pub(super) struct UnixMonitorGuard {
     /// Open fd holding the flock on `lockdir`; dropping it frees the lock.
@@ -29,7 +26,6 @@ pub(super) struct UnixMonitorGuard {
     ino: u64,
 }
 
-#[cfg(unix)]
 impl Drop for UnixMonitorGuard {
     fn drop(&mut self) {
         use std::os::unix::fs::MetadataExt;
@@ -44,7 +40,6 @@ impl Drop for UnixMonitorGuard {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener, MonitorGuard)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
@@ -56,6 +51,23 @@ pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener,
         )
     })?;
     let lockdir = parent.join(format!(".{}", name.to_string_lossy()));
+    // The socket is first bound at lockdir/s — three bytes longer than
+    // the configured path — and must fit sockaddr_un.sun_path with room
+    // for its NUL terminator.
+    const SUN_PATH_MAX: usize = std::mem::size_of::<libc::sockaddr_un>()
+        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let tmp = lockdir.join("s");
+    if tmp.as_os_str().as_encoded_bytes().len() >= SUN_PATH_MAX {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "monitor socket path {} is too long: at most {} bytes (the socket is first bound at {}, 3 bytes longer)",
+                path.display(),
+                SUN_PATH_MAX - 4,
+                tmp.display()
+            ),
+        ));
+    }
 
     // The lock directory is both the private temp dir and the mutual-
     // exclusion token: exactly one live web-safe-block can flock it, so a
@@ -142,10 +154,10 @@ pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener,
                 .map(|m| m.permissions().mode())
                 .unwrap_or(0);
             if pmode & 0o022 != 0 {
-                eprintln!(
+                log_err(&format!(
                     "web-safe-block: warning: monitor socket directory {} is writable by other users; put the socket in a private directory",
                     parent.display()
-                );
+                ));
             }
             Ok((
                 UnixMonitorListener {
@@ -174,7 +186,6 @@ pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener,
 /// How one lock attempt ended. `Gone` and `Mismatch` are races with a
 /// concurrent teardown of `lockdir` and are retried within the bounded
 /// loop in `bind_unix_monitor`; `Fatal` propagates.
-#[cfg(unix)]
 enum LockRace {
     /// `lockdir` vanished mid-attempt; keep the error for retry exhaustion.
     Gone(io::Error),
@@ -187,7 +198,6 @@ enum LockRace {
 /// `DirBuilder::create` itself means the parent is missing and is fatal;
 /// NotFound seen afterwards means a racing teardown unlinked `lockdir`
 /// and is retryable.
-#[cfg(unix)]
 fn lock_attempt(path: &Path, lockdir: &Path) -> Result<std::fs::File, LockRace> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
@@ -226,6 +236,19 @@ fn lock_attempt(path: &Path, lockdir: &Path) -> Result<std::fs::File, LockRace> 
                 Err(e) if e.kind() == ErrorKind::NotFound => return Err(LockRace::Gone(e)),
                 Err(e) => return Err(LockRace::Fatal(e)),
             }
+            // A lock dir owned by another user could be swapped under us;
+            // refuse rather than trust it.
+            let uid = f_md.uid();
+            let me = unsafe { libc::geteuid() };
+            if uid != me {
+                return Err(LockRace::Fatal(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "{} is owned by uid {uid}, not this user (uid {me}); remove it",
+                        lockdir.display()
+                    ),
+                )));
+            }
             // The directory keeps the bound socket private; a
             // world/group-readable one breaks the guarantee.
             let mode = f_md.permissions().mode() & 0o777;
@@ -255,12 +278,10 @@ fn lock_attempt(path: &Path, lockdir: &Path) -> Result<std::fs::File, LockRace> 
 /// with a full listen backlog (live process, wedged accept loop) cannot
 /// block the bind forever. On timeout the bind fails closed; the helper
 /// thread is abandoned.
-#[cfg(unix)]
 fn probe_unix_socket(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
     probe_with(path, timeout, |p| UnixStream::connect(p))
 }
 
-#[cfg(unix)]
 fn probe_with(
     path: &Path,
     timeout: Duration,
@@ -487,6 +508,20 @@ mod unix_tests {
         std::fs::write(&path, b"keep me").unwrap();
         bind_monitor(&unix_addr(&path)).unwrap_err();
         assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn bind_monitor_rejects_too_long_path() {
+        // sun_path holds ~104-108 bytes; the lock-dir temp name is 3 longer.
+        let dir = TempDir::new("mon");
+        let path = dir.join("x".repeat(200));
+        let err = bind_monitor(&unix_addr(&path)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+        assert!(err.to_string().contains("is too long"), "{err}");
+        assert!(err.to_string().contains("/s"), "{err}");
+        // Nothing was bound or left behind.
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[test]
