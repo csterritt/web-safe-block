@@ -132,8 +132,8 @@ impl GlobalBudget {
         }
     }
 
-    /// Remove the exact reservation `t` (searching from the back — unlike
-    /// `refund_attempt`, this is not "the newest entry").
+    /// Remove the exact reservation `t` (searching from the back — like
+    /// `refund_attempt`, the newest matching entry wins).
     pub(crate) fn refund(&mut self, t: Instant) {
         if let Some(i) = self.entries.iter().rposition(|e| *e == t) {
             self.entries.remove(i);

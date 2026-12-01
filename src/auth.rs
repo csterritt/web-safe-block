@@ -124,6 +124,26 @@ pub(crate) async fn login(
             None,
         );
     }
+    // Bound how many logins queue for the Argon2 slot; extras get a 503.
+    // Checked before the failure ledgers are touched so a 503 flood never
+    // spends a global slot or inserts/evicts a per-IP entry.
+    let waiter = match state.login_waiters.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return with_outcome(
+                html_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    login_page(
+                        &state.config.front_page_message,
+                        Some("Server busy, try again shortly."),
+                        &next,
+                    ),
+                ),
+                EventKind::LoginBusy,
+                None,
+            );
+        }
+    };
     // The global budget caps total failures across all clients, so forged
     // CF-Connecting-IP values cannot multiply the daily guess count. It is
     // reserved before the per-IP entry so a refused attempt never inserts
@@ -190,25 +210,6 @@ pub(crate) async fn login(
         ip_t: Some(ip_t),
         global_t: Some(global_t),
     };
-    // Bound how many logins queue for the Argon2 slot; extras get a 503.
-    let waiter = match state.login_waiters.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            drop(reservation);
-            return with_outcome(
-                html_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    login_page(
-                        &state.config.front_page_message,
-                        Some("Server busy, try again shortly."),
-                        &next,
-                    ),
-                ),
-                EventKind::LoginBusy,
-                None,
-            );
-        }
-    };
     // Keep the event unpushed while hashing runs: a client that disconnects
     // mid-hash still gets its failure recorded and counted.
     let hold = slot.hold();
@@ -225,15 +226,28 @@ pub(crate) async fn login(
             let result = users.lookup(&user_name, &phrase);
             // A wrong phrase is a real failure: keep the ledger entries and
             // decide the event here, inside the guarded blocking section.
-            if matches!(result, Ok(None)) {
-                reservation.keep();
-                if let Some(p) = hold.as_ref() {
-                    p.set(
-                        EventKind::LoginFailed,
-                        StatusCode::UNAUTHORIZED.as_u16(),
-                        None,
-                    );
+            match &result {
+                Ok(None) => {
+                    reservation.keep();
+                    if let Some(p) = hold.as_ref() {
+                        p.set(
+                            EventKind::LoginFailed,
+                            StatusCode::UNAUTHORIZED.as_u16(),
+                            None,
+                        );
+                    }
                 }
+                Err(e) => {
+                    LOOKUP_FAILED.log(&format!("web-safe-block: user lookup failed: {e}"));
+                    if let Some(p) = hold.as_ref() {
+                        p.set(
+                            EventKind::LoginError,
+                            StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                            None,
+                        );
+                    }
+                }
+                Ok(Some(_)) => {}
             }
             (result, reservation, hold)
         })
@@ -244,10 +258,8 @@ pub(crate) async fn login(
             LOOKUP_FAILED.log(&format!("web-safe-block: user lookup failed: {e}"));
             login_error(&state.config.front_page_message, &next)
         }
-        Ok((Err(e), _, _)) => {
-            LOOKUP_FAILED.log(&format!("web-safe-block: user lookup failed: {e}"));
-            login_error(&state.config.front_page_message, &next)
-        }
+        // A lookup error already logged and set its event in the closure.
+        Ok((Err(_), _, _)) => login_error(&state.config.front_page_message, &next),
         Ok((Ok(None), _, _)) => {
             // The event is already decided; cancelling this sleep still
             // reports the failure (status 401) when the event is pushed.
@@ -268,11 +280,6 @@ pub(crate) async fn login(
         Ok((Ok(Some(user)), reservation, hold)) => {
             let token = new_token();
             let expires = SystemTime::now() + state.config.session_ttl;
-            slot.provisional(
-                EventKind::LoginSucceeded,
-                StatusCode::SEE_OTHER.as_u16(),
-                Some(user.name.clone()),
-            );
             // Serialize the session write: memory and the database must never
             // disagree about which sessions exist, and `created` stamps must
             // be unique and increasing. The owned guard moves into the
@@ -313,12 +320,23 @@ pub(crate) async fn login(
                             std::io::stdout(),
                             "web-safe-block: user '{user_name}' logged in"
                         );
+                        // The session is durable: the success event is
+                        // decided here, inside the guarded write.
+                        if let Some(p) = hold.as_ref() {
+                            p.set(
+                                EventKind::LoginSucceeded,
+                                StatusCode::SEE_OTHER.as_u16(),
+                                Some(user_name.clone()),
+                            );
+                        }
                         // A success undoes only its own reserved attempt;
                         // earlier failures keep counting.
                         drop(reservation);
                         Ok(())
                     }
                     Err(e) => {
+                        SESSION_SAVE_FAILED
+                            .log(&format!("web-safe-block: session save failed: {e}"));
                         if let Some(p) = hold.as_ref() {
                             p.set(
                                 EventKind::LoginError,
@@ -332,12 +350,8 @@ pub(crate) async fn login(
             })
             .await;
             if !matches!(saved, Ok(Ok(()))) {
-                match &saved {
-                    Ok(Err(e)) => SESSION_SAVE_FAILED
-                        .log(&format!("web-safe-block: session save failed: {e}")),
-                    Err(e) => SESSION_SAVE_FAILED
-                        .log(&format!("web-safe-block: session save failed: {e}")),
-                    _ => {}
+                if let Err(e) = &saved {
+                    SESSION_SAVE_FAILED.log(&format!("web-safe-block: session save failed: {e}"));
                 }
                 return login_error(&state.config.front_page_message, &next);
             }
@@ -395,10 +409,15 @@ pub(crate) async fn logout_page(State(state): State<AppState>, headers: HeaderMa
 
 /// Acknowledge log-out only once the session is durably revoked in users.db.
 /// On failure the cookie and the in-memory session are kept.
-pub(crate) async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub(crate) async fn logout(
+    State(state): State<AppState>,
+    slot: Option<Extension<EventSlot>>,
+    headers: HeaderMap,
+) -> Response {
     if cross_site(&headers, state.config.cookie_secure) {
         return forbidden();
     }
+    let slot = slot.map(|Extension(s)| s).unwrap_or_default();
     let done = |user: Option<String>| {
         let mut resp = (StatusCode::SEE_OTHER, ()).into_response();
         let h = resp.headers_mut();
@@ -416,9 +435,19 @@ pub(crate) async fn logout(State(state): State<AppState>, headers: HeaderMap) ->
     if hashes.is_empty() {
         return done(None);
     }
+    // Every live session is in the map before its cookie is ever sent, so
+    // a syntactically valid token that is not there can never be a live
+    // session: answer without taking session_writes or hitting the db.
+    {
+        let sessions = state.sessions.lock().unwrap();
+        if !hashes.iter().any(|h| sessions.contains_key(h)) {
+            return done(None);
+        }
+    }
     // The owned guard moves into the closure so a cancelled request cannot
     // release it while the delete is still running.
     let writes = state.session_writes.clone().lock_owned().await;
+    let hold = slot.hold();
     let st = state.clone();
     let gone = tokio::task::spawn_blocking(move || {
         let _writes = writes;
@@ -440,26 +469,44 @@ pub(crate) async fn logout(State(state): State<AppState>, headers: HeaderMap) ->
         if present.is_empty() {
             return (false, user, Ok(()));
         }
-        let result = st.config.users.delete_sessions(&present);
-        if result.is_ok() {
-            let mut sessions = st.sessions.lock().unwrap();
-            for h in &present {
-                sessions.remove(h);
+        match st.config.users.delete_sessions(&present) {
+            Ok(()) => {
+                let mut sessions = st.sessions.lock().unwrap();
+                for h in &present {
+                    sessions.remove(h);
+                }
+                // The delete is durable: the outcome is decided here,
+                // inside the guarded write, so a cancelled request still
+                // reports a real log-out.
+                if let Some(p) = hold.as_ref() {
+                    p.set(
+                        EventKind::Logout,
+                        StatusCode::SEE_OTHER.as_u16(),
+                        user.clone(),
+                    );
+                }
+                (true, user, Ok(()))
+            }
+            Err(e) => {
+                SESSION_DELETE_FAILED.log(&format!("web-safe-block: session delete failed: {e}"));
+                if let Some(p) = hold.as_ref() {
+                    p.set(
+                        EventKind::LogoutError,
+                        StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                        user.clone(),
+                    );
+                }
+                (true, user, Err(e))
             }
         }
-        (true, user, result)
     })
     .await;
     match gone {
         Ok((false, _, _)) => done(None),
         Ok((true, user, Ok(()))) => done(user),
         result => {
-            match &result {
-                Ok((_, _, Err(e))) => SESSION_DELETE_FAILED
-                    .log(&format!("web-safe-block: session delete failed: {e}")),
-                Err(e) => SESSION_DELETE_FAILED
-                    .log(&format!("web-safe-block: session delete failed: {e}")),
-                _ => {}
+            if let Err(e) = &result {
+                SESSION_DELETE_FAILED.log(&format!("web-safe-block: session delete failed: {e}"));
             }
             let user = result.ok().and_then(|(_, u, _)| u);
             with_outcome(
@@ -782,6 +829,34 @@ mod tests {
         assert_eq!(failures["203.0.113.1"], [old_t]);
     }
 
+    /// A 503 LoginBusy is refused before either failure ledger is
+    /// touched: a waiter flood cannot spend the global budget or
+    /// insert/evict per-IP entries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn login_busy_never_touches_failures() {
+        let peer: SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let (_dir, state) = state_with_alice(Duration::ZERO);
+        // Hold every waiter permit.
+        let mut permits = Vec::new();
+        while let Ok(p) = state.login_waiters.clone().try_acquire_owned() {
+            permits.push(p);
+        }
+        assert!(!permits.is_empty());
+        for _ in 0..5 {
+            let resp = login(
+                State(state.clone()),
+                ConnectInfo(peer),
+                None,
+                same_origin(),
+                form("alice", "wrong"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert!(state.failures.lock().unwrap().is_empty());
+        assert_eq!(state.global_failures.lock().unwrap().len(), 0);
+    }
+
     /// A logout with no usable session cookie answers immediately without
     /// taking session_writes or hitting the database.
     #[tokio::test]
@@ -790,7 +865,7 @@ mod tests {
         let _held = state.session_writes.clone().lock_owned().await;
         let resp = tokio::time::timeout(
             Duration::from_secs(5),
-            logout(State(state.clone()), same_origin()),
+            logout(State(state.clone()), None, same_origin()),
         )
         .await
         .expect("logout blocked on session_writes");
@@ -803,10 +878,146 @@ mod tests {
         );
         let resp = tokio::time::timeout(
             Duration::from_secs(5),
-            logout(State(state.clone()), headers),
+            logout(State(state.clone()), None, headers),
         )
         .await
         .expect("logout blocked on session_writes");
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        // A syntactically valid token that is not a live session is just
+        // as fast: it never waits on session_writes.
+        let mut headers = same_origin();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("wsb_session={}", "0".repeat(64))).unwrap(),
+        );
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            logout(State(state.clone()), None, headers),
+        )
+        .await
+        .expect("logout blocked on session_writes");
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    }
+
+    /// A login cancelled while parked on session_writes never saved a
+    /// session and reports the provisional client-closed event, not
+    /// login_succeeded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_before_save_reports_no_success() {
+        let peer: SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let (_dir, state) = state_with_alice(Duration::ZERO);
+        let events = state.events.clone();
+        // Hold the session-write mutex so the login future suspends there.
+        let _writes = state.session_writes.clone().lock_owned().await;
+        let (slot, pending) = pending_slot(&events);
+        let st = state.clone();
+        let task = tokio::spawn(login(
+            State(st),
+            ConnectInfo(peer),
+            Some(Extension(slot)),
+            same_origin(),
+            form("alice", "Correct-Horse-Battery-42"),
+        ));
+        // Wait until the lookup finished (hash slot released); the future
+        // is then parked on the held session_writes mutex.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while state.config.hash_slot.try_lock().is_err() {
+            assert!(std::time::Instant::now() < deadline, "lookup never ran");
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(pending);
+        let (batch, _) = events.pending(Duration::ZERO);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].kind, EventKind::Other);
+        assert_eq!(batch[0].status, 499);
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert_eq!(events.today_counts().login_succeeded, 0);
+    }
+
+    /// A logout cancelled mid-delete still reports the durable outcome:
+    /// the delete closure holds the event's Arc and decides it inside the
+    /// guarded write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn cancelled_during_delete_still_reports_logout() {
+        let (_dir, state) = state_with_alice(Duration::ZERO);
+        let events = state.events.clone();
+        // A real session, in the map and in users.db.
+        let token = "f".repeat(64);
+        let cookie_string = hash_token(&token);
+        state
+            .config
+            .users
+            .save_session(
+                &StoredSession {
+                    cookie_string: cookie_string.clone(),
+                    user_name: "alice".into(),
+                    expires: SystemTime::now() + Duration::from_secs(600),
+                    created: unix_micros(),
+                },
+                &[],
+            )
+            .unwrap();
+        state.sessions.lock().unwrap().insert(
+            cookie_string,
+            Session {
+                expires: SystemTime::now() + Duration::from_secs(600),
+                user: "alice".into(),
+                created: 1,
+            },
+        );
+        let mut headers = same_origin();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("wsb_session={token}")).unwrap(),
+        );
+        // Hold session_writes so the delete closure cannot start; the
+        // logout future runs its sessions pre-check, then parks here.
+        let writes = state.session_writes.clone().lock_owned().await;
+        let (slot, pending) = pending_slot(&events);
+        let st = state.clone();
+        let task = tokio::spawn(logout(State(st), Some(Extension(slot)), headers));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The pre-check is done and the future is parked on the mutex we
+        // hold, so the sessions map is free: take it to pin the delete
+        // closure mid-run once it starts.
+        let sessions_guard = loop {
+            match state.sessions.try_lock() {
+                Ok(g) => break g,
+                Err(_) => {
+                    assert!(std::time::Instant::now() < deadline, "pre-check held");
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        drop(writes);
+        while state.session_writes.try_lock().is_ok() {
+            assert!(std::time::Instant::now() < deadline, "delete never ran");
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        task.abort();
+        let _ = task.await;
+        drop(pending);
+        // Releasing the sessions lock lets the closure finish; its hold
+        // drop pushes the event.
+        drop(sessions_guard);
+        let batch = loop {
+            let (batch, _) = events.pending(Duration::ZERO);
+            if !batch.is_empty() {
+                break batch;
+            }
+            assert!(std::time::Instant::now() < deadline, "event never pushed");
+            tokio::task::yield_now().await;
+        };
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].kind, EventKind::Logout);
+        assert_eq!(batch[0].status, 303);
+        assert_eq!(batch[0].user.as_deref(), Some("alice"));
     }
 }

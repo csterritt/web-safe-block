@@ -173,7 +173,7 @@ pub fn write_passphrase_file(path: &Path, phrase: &str) -> Result<(), String> {
     // than silently replace the link.
     if !path.exists() && std::fs::symlink_metadata(path).is_ok() {
         return Err(format!(
-            "{} is a dangling symlink; refusing to write through it",
+            "{} is a dangling symlink; refusing to replace it",
             path.display()
         ));
     }

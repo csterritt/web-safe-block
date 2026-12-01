@@ -401,5 +401,4 @@ async fn restart_keeps_eviction_order() {
     }
     child.kill().unwrap();
     child.wait().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
 }

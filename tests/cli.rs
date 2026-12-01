@@ -35,7 +35,7 @@ fn cli_usage() {
 
 #[test]
 fn cli_requires_config() {
-    let dir = temp_dir();
+    let dir = TempDir::new();
     for cmd in ["serve", "add-user", "set-monitor-passphrase"] {
         let out = bin().arg(cmd).current_dir(&dir).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{cmd}");
@@ -60,12 +60,11 @@ fn cli_requires_config() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("upstream"), "{stderr}");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn cli_write_config_and_c_flag() {
-    let dir = temp_dir();
+    let dir = TempDir::new();
     std::fs::create_dir(dir.join("sub")).unwrap();
     let write = || {
         bin()
@@ -107,7 +106,6 @@ fn cli_write_config_and_c_flag() {
     assert!(child.wait_with_output().unwrap().status.success());
     assert!(dir.join("sub").join(users::DB_FILE).exists());
     assert!(!dir.join(users::DB_FILE).exists());
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -119,7 +117,6 @@ fn cli_serve_requires_users() {
     assert!(!out.status.success());
     assert!(dir.join(users::DB_FILE).exists());
     serve_fails_with(&dir, "has no users");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -142,7 +139,6 @@ fn cli_monitor_must_be_loopback() {
         stderr.contains("monitor_addr must be a loopback"),
         "{stderr}"
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -204,7 +200,6 @@ fn cli_add_user() {
             .unwrap()
             .is_none()
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -258,7 +253,6 @@ fn cli_remove_user() {
         .unwrap();
     assert!(out.status.success());
     serve_fails_with(&dir, "has no users");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -288,7 +282,6 @@ fn cli_list_users() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines, ["admin-bob\ttrue", "alice\tfalse"], "{stdout}");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A users_db path that is a dangling symlink is never followed: SQLite
@@ -304,7 +297,6 @@ fn cli_dangling_symlink_users_db() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("dangling symlink"), "{stderr}");
     assert!(!target.exists(), "symlink target must not be created");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -344,7 +336,6 @@ fn cli_db_file_permissions() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("accessible to other users"), "{stderr}");
     assert_eq!(db.metadata().unwrap().permissions().mode() & 0o777, 0o644);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// write-config creates config.toml 0600 even under a permissive umask,
@@ -353,7 +344,7 @@ fn cli_db_file_permissions() {
 #[test]
 fn cli_config_file_permissions() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = temp_dir();
+    let dir = TempDir::new();
     let out = Command::new("sh")
         .arg("-c")
         .arg("umask 022; exec \"$0\" \"$@\"")
@@ -380,5 +371,4 @@ fn cli_config_file_permissions() {
         config.metadata().unwrap().permissions().mode() & 0o777,
         0o644
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }

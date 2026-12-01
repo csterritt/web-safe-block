@@ -46,7 +46,7 @@ impl Drop for UnixMonitorGuard {
 
 #[cfg(unix)]
 pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener, MonitorGuard)> {
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     let parent = path.parent().unwrap_or(Path::new("/"));
     let name = path.file_name().ok_or_else(|| {
@@ -63,62 +63,25 @@ pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener,
     let lock = {
         let mut tries = 0;
         loop {
-            match std::fs::DirBuilder::new().mode(0o700).create(&lockdir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    // Crash litter is fine only if it is a real directory.
-                    if !std::fs::symlink_metadata(&lockdir)?.is_dir() {
-                        return Err(io::Error::new(
-                            ErrorKind::AlreadyExists,
-                            format!("{} exists and is not a directory", lockdir.display()),
-                        ));
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-            let f = std::fs::File::open(&lockdir)?;
-            match f.try_lock() {
-                Ok(()) => {
-                    // Confirm the dir we locked is still the linked one: a
-                    // failing concurrent bind removes its own lockdir on
-                    // the way out, and locking an unlinked dir would not
-                    // exclude a later instance.
-                    if f.metadata()?.ino() == std::fs::symlink_metadata(&lockdir)?.ino() {
-                        // The directory keeps the bound socket private; a
-                        // world/group-readable one breaks the guarantee.
-                        let mode = f.metadata()?.permissions().mode() & 0o777;
-                        if mode & 0o077 != 0 {
-                            return Err(io::Error::new(
-                                ErrorKind::PermissionDenied,
-                                format!(
-                                    "{} has mode {mode:04o}; it must be private (0700) — fix its permissions or remove it",
-                                    lockdir.display()
-                                ),
-                            ));
-                        }
-                        break f;
-                    }
-                    tries += 1;
-                    if tries > 3 {
-                        return Err(io::Error::new(
-                            ErrorKind::AddrInUse,
-                            format!(
-                                "monitor socket {} is in use by another web-safe-block",
-                                path.display()
-                            ),
-                        ));
-                    }
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(io::Error::new(
+            // A concurrent teardown unlinks lockdir mid-attempt; the
+            // race is retryable within the bounded tries count.
+            let gone = match lock_attempt(path, &lockdir) {
+                Ok(f) => break f,
+                Err(LockRace::Gone(e)) => Some(e),
+                Err(LockRace::Mismatch) => None,
+                Err(LockRace::Fatal(e)) => return Err(e),
+            };
+            tries += 1;
+            if tries > 3 {
+                return Err(gone.unwrap_or_else(|| {
+                    io::Error::new(
                         ErrorKind::AddrInUse,
                         format!(
                             "monitor socket {} is in use by another web-safe-block",
                             path.display()
                         ),
-                    ));
-                }
-                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                    )
+                }));
             }
         }
     };
@@ -208,6 +171,86 @@ pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener,
     }
 }
 
+/// How one lock attempt ended. `Gone` and `Mismatch` are races with a
+/// concurrent teardown of `lockdir` and are retried within the bounded
+/// loop in `bind_unix_monitor`; `Fatal` propagates.
+#[cfg(unix)]
+enum LockRace {
+    /// `lockdir` vanished mid-attempt; keep the error for retry exhaustion.
+    Gone(io::Error),
+    /// The locked dir is no longer the linked one.
+    Mismatch,
+    Fatal(io::Error),
+}
+
+/// One try at creating and flocking `lockdir`. A NotFound from
+/// `DirBuilder::create` itself means the parent is missing and is fatal;
+/// NotFound seen afterwards means a racing teardown unlinked `lockdir`
+/// and is retryable.
+#[cfg(unix)]
+fn lock_attempt(path: &Path, lockdir: &Path) -> Result<std::fs::File, LockRace> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    match std::fs::DirBuilder::new().mode(0o700).create(lockdir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            // Crash litter is fine only if it is a real directory.
+            match std::fs::symlink_metadata(lockdir) {
+                Ok(md) if md.is_dir() => {}
+                Ok(_) => {
+                    return Err(LockRace::Fatal(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!("{} exists and is not a directory", lockdir.display()),
+                    )));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => return Err(LockRace::Gone(e)),
+                Err(e) => return Err(LockRace::Fatal(e)),
+            }
+        }
+        Err(e) => return Err(LockRace::Fatal(e)),
+    }
+    let f = match std::fs::File::open(lockdir) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(LockRace::Gone(e)),
+        Err(e) => return Err(LockRace::Fatal(e)),
+    };
+    match f.try_lock() {
+        Ok(()) => {
+            // Confirm the dir we locked is still the linked one: a failing
+            // concurrent bind removes its own lockdir on the way out, and
+            // locking an unlinked dir would not exclude a later instance.
+            let f_md = f.metadata().map_err(LockRace::Fatal)?;
+            match std::fs::symlink_metadata(lockdir) {
+                Ok(md) if (f_md.dev(), f_md.ino()) == (md.dev(), md.ino()) => {}
+                Ok(_) => return Err(LockRace::Mismatch),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Err(LockRace::Gone(e)),
+                Err(e) => return Err(LockRace::Fatal(e)),
+            }
+            // The directory keeps the bound socket private; a
+            // world/group-readable one breaks the guarantee.
+            let mode = f_md.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(LockRace::Fatal(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "{} has mode {mode:04o}; it must be private (0700) — fix its permissions or remove it",
+                        lockdir.display()
+                    ),
+                )));
+            }
+            Ok(f)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Err(LockRace::Fatal(io::Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "monitor socket {} is in use by another web-safe-block",
+                path.display()
+            ),
+        ))),
+        Err(std::fs::TryLockError::Error(e)) => Err(LockRace::Fatal(e)),
+    }
+}
+
 /// Stale-socket liveness check: connect on a helper thread so a socket
 /// with a full listen backlog (live process, wedged accept loop) cannot
 /// block the bind forever. On timeout the bind fails closed; the helper
@@ -248,11 +291,11 @@ mod unix_tests {
         Event, EventKind, EventQueue, MonitorAddr, MonitorListener, bind_monitor, spawn_monitor,
     };
     use crate::monitor_auth::MonitorAuth;
+    use crate::test_support::TempDir;
     use std::io::BufRead;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     fn ev(path: &str) -> Event {
@@ -273,16 +316,12 @@ mod unix_tests {
     // Short paths: sun_path is limited (~104 bytes on macOS).
     const PHRASE: &str = "correct horse battery 42!";
 
-    fn sock(name: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "wsb-mon-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join(name)
+    /// A socket path inside a self-cleaning TempDir (returned guard must
+    /// outlive the path).
+    fn sock(name: &str) -> (TempDir, PathBuf) {
+        let dir = TempDir::new("mon");
+        let path = dir.join(name);
+        (dir, path)
     }
 
     fn unix_addr(path: &Path) -> MonitorAddr {
@@ -291,8 +330,7 @@ mod unix_tests {
 
     #[test]
     fn bind_monitor_creates_private_socket() {
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (dir, path) = sock("m.sock");
         let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
         assert!(matches!(listener, MonitorListener::Unix(_)));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -318,14 +356,13 @@ mod unix_tests {
         drop(guard);
         assert!(!path.exists(), "guard removed the socket");
         assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The temporary bind path must not push a path that fits in
     /// sun_path (104 bytes on macOS) over the limit.
     #[test]
     fn bind_monitor_long_directory() {
-        let base = sock("x").parent().unwrap().to_path_buf();
+        let (_base_guard, base) = sock("x");
         let pad = 85usize.saturating_sub(base.as_os_str().len() + 1).max(1);
         let dir = base.join("d".repeat(pad));
         std::fs::create_dir_all(&dir).unwrap();
@@ -335,13 +372,11 @@ mod unix_tests {
         UnixStream::connect(&path).unwrap();
         drop(bound);
         assert!(!path.exists(), "guard removed the socket");
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
     fn bind_monitor_replaces_stale_socket() {
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (dir, path) = sock("m.sock");
         {
             let _dead = UnixListener::bind(&path).unwrap();
         }
@@ -353,15 +388,13 @@ mod unix_tests {
         drop(guard);
         assert!(!path.exists(), "guard removed the socket");
         assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A crashed run leaves the lock directory and its unpublished `s`
     /// behind; the next bind cleans both up and succeeds.
     #[test]
     fn bind_monitor_clears_lockdir_litter() {
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (dir, path) = sock("m.sock");
         let lockdir = dir.join(".m.sock");
         // Crash litter keeps the mode the bind created it with.
         std::fs::DirBuilder::new()
@@ -376,15 +409,13 @@ mod unix_tests {
         drop(guard);
         assert!(!path.exists(), "guard removed the socket");
         assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// While one instance's guard is alive a second bind is refused, and
     /// dropping the guard unlinks the socket and the lock directory.
     #[test]
     fn bind_monitor_second_instance_refused() {
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (dir, path) = sock("m.sock");
         let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
         let err = bind_monitor(&unix_addr(&path)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AddrInUse, "{err}");
@@ -395,37 +426,32 @@ mod unix_tests {
         drop(guard);
         assert!(!path.exists(), "guard removed the socket");
         assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A lock directory that already exists with permissive mode is
     /// refused — the privacy of the bound socket depends on it.
     #[test]
     fn bind_monitor_refuses_permissive_lockdir() {
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (dir, path) = sock("m.sock");
         let lockdir = dir.join(".m.sock");
         std::fs::create_dir(&lockdir).unwrap();
         std::fs::set_permissions(&lockdir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let err = bind_monitor(&unix_addr(&path)).unwrap_err();
         assert!(err.to_string().contains("mode 0755"), "{err}");
         assert!(lockdir.exists(), "pre-existing lockdir left alone");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A socket in a world-writable parent directory still binds; the
     /// exposure is a warning, not a refusal.
     #[test]
     fn bind_monitor_warns_writable_parent() {
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (dir, path) = sock("m.sock");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         let (listener, guard) = bind_monitor(&unix_addr(&path)).unwrap();
         assert!(matches!(listener, MonitorListener::Unix(_)));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         drop(listener);
         drop(guard);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A liveness probe that never answers fails the bind closed
@@ -447,31 +473,26 @@ mod unix_tests {
 
     #[test]
     fn bind_monitor_live_socket_in_use() {
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (_dir, path) = sock("m.sock");
         let _live = UnixListener::bind(&path).unwrap();
         let err = bind_monitor(&unix_addr(&path)).unwrap_err();
         assert!(err.to_string().contains("in use"), "{err}");
         assert!(path.exists(), "live socket left alone");
         drop(_live);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn bind_monitor_refuses_regular_file() {
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (_dir, path) = sock("m.sock");
         std::fs::write(&path, b"keep me").unwrap();
         bind_monitor(&unix_addr(&path)).unwrap_err();
         assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn unix_monitor_streams_events() {
         use std::io::BufReader;
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (dir, path) = sock("m.sock");
         let (listener, _guard) = bind_monitor(&unix_addr(&path)).unwrap();
         let q = Arc::new(EventQueue::new(10));
         spawn_monitor(listener, q.clone(), None).unwrap();
@@ -508,7 +529,6 @@ mod unix_tests {
         drop(_guard);
         assert!(!path.exists(), "guard removed the socket");
         assert!(!dir.join(".m.sock").exists(), "guard removed the lockdir");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A unix monitor with a pass phrase enforces it: a wrong phrase
@@ -516,8 +536,7 @@ mod unix_tests {
     #[test]
     fn unix_monitor_enforces_passphrase() {
         use std::io::Write;
-        let path = sock("m.sock");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (_dir, path) = sock("m.sock");
         let (listener, _guard) = bind_monitor(&unix_addr(&path)).unwrap();
         let q = Arc::new(EventQueue::new(10));
         let mut auth =
@@ -551,6 +570,5 @@ mod unix_tests {
         assert_eq!(connect(PHRASE)["kind"], "daily_counts");
         assert_eq!(q.today_counts().monitor_auth_failed, 1);
         drop(_guard);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

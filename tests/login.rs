@@ -565,16 +565,37 @@ async fn login_waiters_saturated_is_busy() {
             .body("user=alice&phrase=wrong&next=%2F")
             .send()
     };
-    // The first login takes the only waiter permit and parks on the hash
-    // slot we hold.
+    // Some login takes the only waiter permit and parks on the hash slot
+    // we hold — which request wins the race does not matter.
     let first = tokio::spawn(login(&client));
-    // Probe until a login is refused: that proves the first login holds the
-    // permit, after which every probe is refused deterministically.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // Probe until a login is refused: that proves a request holds the
+    // permit, after which every probe is refused deterministically. A
+    // probe can itself win the race and park on the hash slot — keep it
+    // spawned rather than awaiting it (an awaited probe would block the
+    // test; a cancelled one releases the permit again), and let the next
+    // probe prove saturation.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut parked = Vec::new();
     loop {
-        let resp = login(&client).await.unwrap();
-        if resp.status() == 503 {
-            break;
+        let mut probe = tokio::spawn(login(&client));
+        match tokio::time::timeout(Duration::from_secs(2), &mut probe).await {
+            Ok(Ok(Ok(resp))) if resp.status() == 503 => break,
+            // A completed probe that was not refused should be impossible
+            // while the hash slot is held, but keep probing regardless.
+            Ok(Ok(Ok(resp))) => eprintln!("probe answered {}, retrying", resp.status()),
+            Ok(Ok(Err(e))) => panic!("probe failed: {e}"),
+            Ok(Err(e)) => panic!("probe task failed: {e}"),
+            Err(_) => {
+                // The probe parked on the hash slot: its handler now
+                // holds the permit, so a further probe is refused.
+                parked.push(probe);
+                let resp = tokio::time::timeout(Duration::from_secs(2), login(&client))
+                    .await
+                    .expect("a parked login must busy the queue")
+                    .unwrap();
+                assert_eq!(resp.status(), 503);
+                break;
+            }
         }
         assert!(std::time::Instant::now() < deadline, "never saw 503");
         tokio::task::yield_now().await;
@@ -584,4 +605,7 @@ async fn login_waiters_saturated_is_busy() {
     assert!(resp.text().await.unwrap().contains("Server busy"));
     drop(_held);
     first.await.unwrap().unwrap();
+    for p in parked {
+        let _ = p.await;
+    }
 }

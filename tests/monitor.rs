@@ -302,7 +302,6 @@ fn cli_tcp_monitor_passphrase() {
 
     child.kill().unwrap();
     child.wait().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// serve under `umask 000` still creates the monitor unix socket with mode
@@ -370,5 +369,4 @@ fn cli_unix_monitor_socket() {
     }
     assert!(!sock.exists(), "socket left behind after SIGTERM");
     assert!(!dir.join(".m.sock").exists(), "lock directory left behind");
-    std::fs::remove_dir_all(&dir).unwrap();
 }

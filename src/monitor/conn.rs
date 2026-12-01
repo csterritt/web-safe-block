@@ -34,6 +34,7 @@ const MONITOR_MAX_AUTH_LINE: usize = 1024;
 
 static ACCEPT_LOG: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 static AUTH_FAIL_LOG: LogThrottle = LogThrottle::new(Duration::from_secs(10));
+static SPAWN_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(60));
 
 /// Run the monitor on its own OS thread. Each accepted client is served on a
 /// further thread so a second client can be turned away immediately. With
@@ -74,7 +75,10 @@ pub fn spawn_monitor(
                         .spawn(move || {
                             serve_authenticated(stream, auth, &conn_events, &pending);
                         });
-                    if spawned.is_err() {
+                    if let Err(e) = spawned {
+                        SPAWN_FAILED.log(&format!(
+                            "web-safe-block: monitor connection thread spawn failed: {e}"
+                        ));
                         pending_auth.fetch_sub(1, Ordering::SeqCst);
                     }
                     continue;
@@ -100,7 +104,10 @@ pub fn spawn_monitor(
                         let _guard = Guard(&conn_events);
                         let _ = serve_monitor(stream, &conn_events);
                     });
-                if spawned.is_err() {
+                if let Err(e) = spawned {
+                    SPAWN_FAILED.log(&format!(
+                        "web-safe-block: monitor connection thread spawn failed: {e}"
+                    ));
                     events.disconnect();
                 }
             }
@@ -157,13 +164,19 @@ fn read_auth_line(
     deadline: Instant,
 ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     let mut line = zeroize::Zeroizing::new(Vec::with_capacity(MONITOR_MAX_AUTH_LINE + 1));
+    // Setting a timeout is a per-read syscall; only refresh it once per
+    // ~100ms of elapsed time, accepting that much overshoot past `deadline`.
+    let mut timeout_set_for: Option<Duration> = None;
     loop {
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
             return None;
         }
-        if stream.set_read_timeout(Some(remain)).is_err() {
-            return None;
+        if timeout_set_for.is_none_or(|t| t.saturating_sub(remain) >= Duration::from_millis(100)) {
+            if stream.set_read_timeout(Some(remain)).is_err() {
+                return None;
+            }
+            timeout_set_for = Some(remain);
         }
         let mut byte = [0u8; 1];
         match stream.read(&mut byte) {
@@ -175,12 +188,14 @@ fn read_auth_line(
                 return (line.len() <= MONITOR_MAX_AUTH_LINE).then_some(line);
             }
             Ok(_) => {
-                line.push(byte[0]);
                 // One byte over the cap is allowed so a CRLF terminator's
-                // CR has room; anything more is over-length.
-                if line.len() > MONITOR_MAX_AUTH_LINE + 1 {
+                // CR has room; anything more is over-length. Checked before
+                // pushing so the buffer never exceeds its preallocated
+                // capacity (a realloc would leave an unzeroized copy).
+                if line.len() > MONITOR_MAX_AUTH_LINE {
                     return None;
                 }
+                line.push(byte[0]);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return None,
@@ -188,8 +203,8 @@ fn read_auth_line(
     }
 }
 
-/// Sleep `auth.fail_delay`, send `msg` nonblocking, count and log a failed
-/// attempt, and report failure.
+/// Sleep `auth.fail_delay`, count and log a failed attempt, send `msg`
+/// nonblocking, and report failure.
 fn refuse(
     stream: &mut dyn MonitorStream,
     auth: &MonitorAuth,
@@ -197,10 +212,10 @@ fn refuse(
     msg: &[u8],
 ) -> io::Result<bool> {
     thread::sleep(auth.fail_delay);
-    let _ = stream.set_nonblocking(true);
-    let _ = stream.write_all(msg);
     events.monitor_auth_failed();
     AUTH_FAIL_LOG.log("web-safe-block: monitor authentication failed");
+    let _ = stream.set_nonblocking(true);
+    let _ = stream.write_all(msg);
     Ok(false)
 }
 
@@ -554,7 +569,6 @@ mod tests {
         );
         assert!(next_line(&mut r).is_none(), "connection not closed");
         // A later authenticated client sees the failed attempt counted.
-        std::thread::sleep(Duration::from_millis(100));
         let (_s2, mut r2) = auth_client(addr, Some(PHRASE));
         let v = next_line(&mut r2).unwrap();
         assert_eq!(v["kind"], "daily_counts");

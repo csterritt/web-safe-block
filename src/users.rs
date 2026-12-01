@@ -143,23 +143,14 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Column names of `table`, or an empty Vec if it does not exist.
-fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
-    conn.prepare(&format!("PRAGMA table_info({})", quoted(table)))?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect()
-}
-
-/// True if the file's schema predates the current one (a `users` table
-/// without `salt`, or a `sessions` table without `created`) and cannot be
-/// migrated.
-fn stale_schema(conn: &Connection) -> rusqlite::Result<bool> {
-    let users = table_columns(conn, "users")?;
-    if !users.is_empty() && !users.iter().any(|c| c == "salt") {
-        return Ok(true);
+/// True if the file's schema (as read by `table_info`) predates the
+/// current one (a `users` table without `salt`, or a `sessions` table
+/// without `created`) and cannot be migrated.
+fn stale_schema(users: &[(String, String, bool)], sessions: &[(String, String, bool)]) -> bool {
+    if !users.is_empty() && !users.iter().any(|(c, _, _)| c == "salt") {
+        return true;
     }
-    let sessions = table_columns(conn, "sessions")?;
-    Ok(!sessions.is_empty() && !sessions.iter().any(|c| c == "created"))
+    !sessions.is_empty() && !sessions.iter().any(|(c, _, _)| c == "created")
 }
 
 fn stale_schema_err(path: &Path) -> String {
@@ -171,9 +162,16 @@ fn stale_schema_err(path: &Path) -> String {
     )
 }
 
+/// Column metadata as read by `table_info`: (name, declared type, NOT NULL).
+type ColInfo = (String, String, bool);
+
+/// Key columns of one unique index: (column name — `None` for an
+/// expression key, collation).
+type IndexKeys = Vec<(Option<String>, String)>;
+
 /// Column (name, declared type, NOT NULL) tuples of `table`, or an empty
 /// Vec if it does not exist.
-fn table_info(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, String, bool)>> {
+fn table_info(conn: &Connection, table: &str) -> rusqlite::Result<Vec<ColInfo>> {
     conn.prepare(&format!("PRAGMA table_info({})", quoted(table)))?
         .query_map([], |r| {
             Ok((
@@ -185,8 +183,10 @@ fn table_info(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, S
         .collect()
 }
 
-/// Key columns (name, collation) of every UNIQUE index on `table`.
-fn unique_indexes(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Vec<(String, String)>>> {
+/// Key columns (name, collation) of every UNIQUE index on `table`. An
+/// expression key (e.g. `lower(salt)`) has a NULL name and is kept as
+/// `None` so the column count still reflects every key.
+fn unique_indexes(conn: &Connection, table: &str) -> rusqlite::Result<Vec<IndexKeys>> {
     let mut stmt = conn.prepare(&format!("PRAGMA index_list({})", quoted(table)))?;
     let names: Vec<String> = stmt
         .query_map([], |r| {
@@ -207,7 +207,7 @@ fn unique_indexes(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Vec<(S
     let mut out = Vec::new();
     for idx in names {
         let mut stmt = conn.prepare(&format!("PRAGMA index_xinfo({})", quoted(&idx)))?;
-        let cols: Vec<(String, String)> = stmt
+        let cols: Vec<(Option<String>, String)> = stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, Option<String>>(2)?,
@@ -218,7 +218,7 @@ fn unique_indexes(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Vec<(S
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .filter(|(_, _, key)| *key != 0)
-            .filter_map(|(name, coll, _)| name.map(|n| (n, coll)))
+            .map(|(name, coll, _)| (name, coll))
             .collect();
         out.push(cols);
     }
@@ -231,7 +231,11 @@ fn unique_indexes(conn: &Connection, table: &str) -> rusqlite::Result<Vec<Vec<(S
 /// the sessions→users foreign key the code relies on. Missing tables are
 /// fine: `init` creates them on read-write paths and `list-users` does
 /// not need `sessions`.
-fn schema_problem(conn: &Connection) -> rusqlite::Result<Option<String>> {
+fn schema_problem(
+    conn: &Connection,
+    users: &[ColInfo],
+    sessions: &[ColInfo],
+) -> rusqlite::Result<Option<String>> {
     const EXPECTED: &[(&str, &[(&str, &str)])] = &[
         (
             "users",
@@ -252,8 +256,7 @@ fn schema_problem(conn: &Connection) -> rusqlite::Result<Option<String>> {
             ],
         ),
     ];
-    for &(table, cols) in EXPECTED {
-        let actual = table_info(conn, table)?;
+    for (&(table, cols), actual) in EXPECTED.iter().zip([users, sessions]) {
         if actual.is_empty() {
             continue;
         }
@@ -267,23 +270,25 @@ fn schema_problem(conn: &Connection) -> rusqlite::Result<Option<String>> {
                 }
             }
         }
-        for (n, _, _) in &actual {
+        for (n, _, _) in actual {
             if !cols.iter().any(|&(name, _)| name == n) {
                 return Ok(Some(format!("{table} has unexpected column {n}")));
             }
         }
     }
-    if !table_info(conn, "users")?.is_empty()
+    if !users.is_empty()
         && !unique_indexes(conn, "users")?.iter().any(|cols| {
-            cols.len() == 1 && cols[0].0 == "user_name" && cols[0].1.eq_ignore_ascii_case("nocase")
+            cols.len() == 1
+                && cols[0].0.as_deref() == Some("user_name")
+                && cols[0].1.eq_ignore_ascii_case("nocase")
         })
     {
         return Ok(Some("users.user_name must be UNIQUE COLLATE NOCASE".into()));
     }
-    if !table_info(conn, "sessions")?.is_empty() {
+    if !sessions.is_empty() {
         if !unique_indexes(conn, "sessions")?
             .iter()
-            .any(|cols| cols.len() == 1 && cols[0].0 == "cookie_string")
+            .any(|cols| cols.len() == 1 && cols[0].0.as_deref() == Some("cookie_string"))
         {
             return Ok(Some("sessions.cookie_string must be UNIQUE".into()));
         }
@@ -424,10 +429,13 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
         // A dangling symlink still resolves for open(): SQLite would create
         // the (uncontrolled) target, so refuse before touching the file.
         if std::fs::symlink_metadata(path).is_ok() {
-            return Err(format!(
-                "{} is a dangling symlink; refusing to create the database through it",
-                path.display()
-            ));
+            return Err(match kind {
+                OpenKind::Add => format!(
+                    "{} is a dangling symlink; refusing to create the database through it",
+                    path.display()
+                ),
+                _ => format!("{} is a dangling symlink; {hint}", path.display()),
+            });
         }
         match kind {
             OpenKind::Add => create_private_db(path)?,
@@ -460,10 +468,12 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
                 })?,
         ),
     };
-    if stale_schema(&conn).map_err(cannot_open)? {
+    let users_info = table_info(&conn, "users").map_err(cannot_open)?;
+    let sessions_info = table_info(&conn, "sessions").map_err(cannot_open)?;
+    if stale_schema(&users_info, &sessions_info) {
         return Err(stale_schema_err(path));
     }
-    if let Some(what) = schema_problem(&conn).map_err(cannot_open)? {
+    if let Some(what) = schema_problem(&conn, &users_info, &sessions_info).map_err(cannot_open)? {
         return Err(format!(
             "{} has an unexpected schema: {what}; stop serve, move users.db together with \
              users.db-wal and users.db-shm aside, and re-add users with: \
@@ -552,7 +562,10 @@ pub fn add_users(
 fn read_line_capped(input: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<bool> {
     buf.clear();
     while buf.len() <= MAX_LINE + 1 {
-        let avail = input.fill_buf()?;
+        let avail = match input.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            r => r?,
+        };
         if avail.is_empty() {
             return Ok(!buf.is_empty());
         }
@@ -574,7 +587,10 @@ fn read_line_capped(input: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Res
 /// storing them.
 fn discard_line(input: &mut impl BufRead) -> std::io::Result<()> {
     loop {
-        let avail = input.fill_buf()?;
+        let avail = match input.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            r => r?,
+        };
         if avail.is_empty() {
             return Ok(());
         }
@@ -661,7 +677,12 @@ fn add_users_inner(
         };
         let mut words = line.split_whitespace();
         let Some(name) = words.next() else { continue };
-        let phrase = zeroize::Zeroizing::new(words.collect::<String>());
+        // Sized to the whole line: a growing String would leave unzeroized
+        // copies of the phrase on the heap.
+        let mut phrase = zeroize::Zeroizing::new(String::with_capacity(line.len()));
+        for w in words {
+            phrase.push_str(w);
+        }
         let problem = if name.len() > 64 || !name.chars().all(|c| c.is_ascii_graphic()) {
             Some(format!(
                 "user name '{name}' must be 1-64 printable ASCII characters"
@@ -731,6 +752,12 @@ fn commit_users(
         return Ok(());
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // Counts and messages are buffered until the commit succeeds: an
+    // insert error or a failed commit rolls the whole batch back, and
+    // callers must not see rolled-back users reported as added.
+    let mut batch_added = 0;
+    let mut batch_skipped = 0;
+    let mut messages = Vec::new();
     for p in pending {
         let changed = tx.execute(
             "INSERT INTO users (user_name, salt, pass_phrase, is_admin) \
@@ -739,16 +766,20 @@ fn commit_users(
         )?;
         if changed == 0 {
             let _ = writeln!(
-                err,
+                messages,
                 "line {}: skipped: user '{}' already exists",
                 p.line_no, p.name
             );
-            *skipped += 1;
+            batch_skipped += 1;
         } else {
-            *added += 1;
+            batch_added += 1;
         }
     }
-    tx.commit()
+    tx.commit()?;
+    let _ = err.write_all(&messages);
+    *skipped += batch_skipped;
+    *added += batch_added;
+    Ok(())
 }
 
 fn user_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -1098,6 +1129,52 @@ mod tests {
         }
     }
 
+    /// A BufRead whose first fill_buf returns EINTR, then serves data.
+    struct InterruptedOnce {
+        inner: std::io::Cursor<Vec<u8>>,
+        erred: bool,
+    }
+
+    impl std::io::Read for InterruptedOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl std::io::BufRead for InterruptedOnce {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if !self.erred {
+                self.erred = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "eintr",
+                ));
+            }
+            self.inner.fill_buf()
+        }
+        fn consume(&mut self, n: usize) {
+            self.inner.consume(n);
+        }
+    }
+
+    /// A signal interrupting a buffered read retries, not fails the line.
+    #[test]
+    fn add_users_retries_interrupted_reads() {
+        let conn = mem_db();
+        let input = InterruptedOnce {
+            inner: std::io::Cursor::new(b"alice Correct Horse Battery 42!\n".to_vec()),
+            erred: false,
+        };
+        let mut err = Vec::new();
+        let (added, skipped) = add_users(&conn, input, &mut err).unwrap();
+        assert_eq!(
+            (added, skipped),
+            (1, 0),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+
     #[test]
     fn add_users_commits_in_chunks() {
         let conn = mem_db();
@@ -1115,6 +1192,35 @@ mod tests {
         for i in 0..5 {
             assert!(user_exists(&conn, &format!("user{i}")).unwrap());
         }
+    }
+
+    /// A mid-batch insert failure rolls back its whole chunk, so the
+    /// reported "added before the error" count matches what committed.
+    #[test]
+    fn add_users_failed_chunk_reports_committed_count() {
+        let conn = mem_db();
+        conn.execute(
+            "CREATE TRIGGER boom BEFORE INSERT ON users \
+             BEGIN SELECT RAISE(ABORT, 'boom') WHERE NEW.user_name = 'boom'; END",
+            [],
+        )
+        .unwrap();
+        let mut err = Vec::new();
+        let r = add_users_chunked(
+            &conn,
+            "a Correct Horse Battery 42!\nb Correct Horse Battery 42!\nc Correct Horse Battery 42!\nboom Correct Horse Battery 42!\n"
+                .as_bytes(),
+            &mut err,
+            2,
+        );
+        assert!(r.is_err(), "{r:?} {}", String::from_utf8_lossy(&err));
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("added 2 user(s) before the error"), "{err}");
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "{err}");
+        assert!(!err.contains("skipped: user 'c'"), "{err}");
     }
 
     #[test]
@@ -1491,7 +1597,9 @@ mod tests {
             "{VALID_USERS}; CREATE UNIQUE INDEX \"users-name\" ON users(user_name);"
         ));
         let conn = Connection::open(&path).unwrap();
-        assert_eq!(schema_problem(&conn).unwrap(), None);
+        let u = table_info(&conn, "users").unwrap();
+        let s = table_info(&conn, "sessions").unwrap();
+        assert_eq!(schema_problem(&conn, &u, &s).unwrap(), None);
         drop(conn);
 
         let (_dir, path) = schema_db(
@@ -1504,6 +1612,28 @@ mod tests {
                WHERE user_name != '';",
         );
         assert_schema_rejected(&path, "users.user_name must be UNIQUE COLLATE NOCASE");
+    }
+
+    /// An expression key in a unique index has no column name; it must
+    /// still count toward the key count, not collapse to one column.
+    #[test]
+    fn expression_key_index_not_single_column() {
+        let (_dir, path) = schema_db(
+            "CREATE TABLE users (
+                user_name TEXT NOT NULL COLLATE NOCASE,
+                salt TEXT NOT NULL,
+                pass_phrase TEXT NOT NULL,
+                is_admin BOOLEAN NOT NULL
+            ); CREATE UNIQUE INDEX expr_idx
+               ON users(user_name COLLATE NOCASE, lower(salt));",
+        );
+        let conn = Connection::open(&path).unwrap();
+        let u = table_info(&conn, "users").unwrap();
+        let s = table_info(&conn, "sessions").unwrap();
+        assert_eq!(
+            schema_problem(&conn, &u, &s).unwrap().as_deref(),
+            Some("users.user_name must be UNIQUE COLLATE NOCASE")
+        );
     }
 
     #[test]
@@ -1724,8 +1854,7 @@ mod tests {
 
     #[test]
     fn lookup_reports_db_errors() {
-        let dir = std::env::temp_dir().join(format!("wsb-users-err-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("err");
         let path = dir.join(DB_FILE);
         let conn = open_for_add(&path).unwrap();
         add_users(

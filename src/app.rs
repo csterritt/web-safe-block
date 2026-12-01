@@ -151,7 +151,9 @@ impl PendingEvent {
 
 impl Drop for PendingEvent {
     fn drop(&mut self) {
-        self.events.push(self.ev.get_mut().unwrap().clone());
+        // A poisoned mutex during unwinding must not abort the process.
+        self.events
+            .push(self.ev.get_mut().unwrap_or_else(|e| e.into_inner()).clone());
     }
 }
 
@@ -188,9 +190,9 @@ impl EventSlot {
     }
 }
 
-/// Push one event per request, using the `Outcome` the handler attached.
 static SESSION_RELOAD_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 
+/// Push one event per request, using the `Outcome` the handler attached.
 async fn record_event(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let peer = req
         .extensions()

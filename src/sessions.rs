@@ -145,13 +145,13 @@ pub(crate) fn insert_session(
     removed
 }
 
+static EXPIRED_DELETE_FAILED: LogThrottle = LogThrottle::new(std::time::Duration::from_secs(10));
+
 /// Drop expired rows in the database, then rebuild the in-memory map from
 /// whatever rows remain. Picks up removals made by other processes (such as
 /// `remove-user`) as well as expiries. Returns the largest `created` stamp
 /// loaded, so the caller can keep issuing increasing stamps. Callers hold
 /// `session_writes`; the map lock is only taken for the final swap.
-static EXPIRED_DELETE_FAILED: LogThrottle = LogThrottle::new(std::time::Duration::from_secs(10));
-
 pub(crate) fn reload_sessions(state: &AppState) -> rusqlite::Result<i64> {
     let now = SystemTime::now();
     // A failed delete (locked/read-only db) must not prevent the reload.

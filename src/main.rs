@@ -152,12 +152,17 @@ fn list_users(settings: Settings) -> ExitCode {
 /// Read the first line of stdin (at most 1024 bytes excluding its LF or
 /// CRLF terminator).
 fn read_stdin_line() -> Result<zeroize::Zeroizing<String>, String> {
-    use std::io::Read;
     let mut stdin = std::io::stdin().lock();
+    read_line_from(&mut stdin)
+}
+
+/// Read the first line from `r` (at most 1024 bytes excluding its LF or
+/// CRLF terminator).
+fn read_line_from(r: &mut impl std::io::Read) -> Result<zeroize::Zeroizing<String>, String> {
     let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(1026));
     let mut byte = [0u8; 1];
     loop {
-        match stdin.read(&mut byte) {
+        match r.read(&mut byte) {
             Ok(0) => break,
             Ok(_) if byte[0] == b'\n' => break,
             Ok(_) if buf.len() > 1025 => {
@@ -225,13 +230,13 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
         eprintln!(
             "web-safe-block: warning: edge_secret is empty, so CF-Connecting-IP is trusted from any loopback peer: any local process (including the protected app) can choose the client IP used for the login rate limit, the monitor and X-Forwarded-For"
         );
-        if !settings.listen_addr.ip().is_loopback() {
+        if !settings.listen_addr.ip().to_canonical().is_loopback() {
             eprintln!(
                 "web-safe-block: warning: listen_addr {} is not a loopback address; CF-Connecting-IP is only trusted from loopback peers, so clients reaching it directly are rate-limited by their own address",
                 settings.listen_addr
             );
         }
-    } else if !settings.listen_addr.ip().is_loopback() {
+    } else if !settings.listen_addr.ip().to_canonical().is_loopback() {
         eprintln!(
             "web-safe-block: warning: listen_addr {} is not a loopback address; requests without the edge header are refused, but the port is still reachable directly",
             settings.listen_addr
@@ -382,6 +387,36 @@ mod tests {
         assert_eq!(
             parse_args(["-c".into(), bad, "serve".into()].into_iter()),
             Some((want, "serve".to_string(), None))
+        );
+    }
+
+    fn read_line(data: &[u8]) -> Result<String, String> {
+        read_line_from(&mut std::io::Cursor::new(data.to_vec())).map(|z| z.to_string())
+    }
+
+    #[test]
+    fn read_line_cases() {
+        // 1024 bytes plus either terminator is accepted.
+        let n = "x".repeat(1024);
+        assert_eq!(read_line(format!("{n}\n").as_bytes()).unwrap(), n);
+        assert_eq!(read_line(format!("{n}\r\n").as_bytes()).unwrap(), n);
+        // 1025 bytes is over the cap, with or without CRLF.
+        let over = "x".repeat(1025);
+        assert_eq!(
+            read_line(format!("{over}\n").as_bytes()),
+            Err("pass phrase line longer than 1024 bytes".into())
+        );
+        assert_eq!(
+            read_line(format!("{over}\r\n").as_bytes()),
+            Err("pass phrase line longer than 1024 bytes".into())
+        );
+        // EOF without a newline still yields the line.
+        assert_eq!(read_line(b"no newline here").unwrap(), "no newline here");
+        assert_eq!(read_line(b"\n"), Err("empty pass phrase".into()));
+        assert_eq!(read_line(b""), Err("empty pass phrase".into()));
+        assert_eq!(
+            read_line(&[0xff, b'\n']),
+            Err("pass phrase line is not UTF-8".into())
         );
     }
 }

@@ -332,12 +332,16 @@ impl MonitorClient {
             return m;
         }
         m.daily.push(first);
-        // The rest of the daily block was already written in one write;
-        // anything non-daily means the block ended.
-        m.r.get_ref()
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
+        // The rest of the daily block was already written in one write:
+        // complete lines already in the buffer are drained for free, and
+        // an unbuffered read probes for at most 50 ms before the block is
+        // declared over.
         loop {
+            if !m.r.buffer().contains(&b'\n') {
+                m.r.get_ref()
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+            }
             let mut line = String::new();
             match m.r.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
@@ -446,12 +450,13 @@ pub(crate) fn run_add_user(dir: &std::path::Path, input: &str) -> std::process::
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // A child that exits before reading stdin (e.g. its open step failed)
+    // closes the pipe first; that is the case under test, not a panic.
+    if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        panic!("{e}");
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -469,12 +474,11 @@ pub(crate) fn run_set_monitor_passphrase(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        panic!("{e}");
+    }
     child.wait_with_output().unwrap()
 }
 

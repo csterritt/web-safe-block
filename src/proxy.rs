@@ -208,9 +208,9 @@ struct RequestBody<B> {
     inner: B,
     stop: tokio::sync::oneshot::Receiver<()>,
     idle: Duration,
-    /// Idle deadline, reset on each data frame and polled only while the
-    /// inner body is pending.
-    sleep: Pin<Box<tokio::time::Sleep>>,
+    /// Idle timer, armed only while the inner body is pending; any Ready
+    /// disarms it, so backpressure never counts as idle time.
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Set once the stream ended or the stop signal arrived; the body then
     /// reports end-of-stream forever.
     done: bool,
@@ -222,7 +222,7 @@ impl<B> RequestBody<B> {
             inner,
             stop,
             idle,
-            sleep: Box::pin(tokio::time::sleep(idle)),
+            sleep: None,
             done: false,
         }
     }
@@ -261,30 +261,40 @@ where
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(None) => {
                 self.done = true;
+                self.sleep = None;
                 Poll::Ready(None)
             }
             // Trailers are not supported and are dropped in both
             // directions; a trailers frame is always last.
             Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => {
                 self.done = true;
+                self.sleep = None;
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Ok(frame))) => {
-                let next = tokio::time::Instant::now() + self.idle;
-                self.sleep.as_mut().reset(next);
+                self.sleep = None;
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(io::Error::other(e)))),
-            Poll::Pending => match self.sleep.as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    self.done = true;
-                    Poll::Ready(Some(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "client upload idle timeout",
-                    ))))
+            Poll::Ready(Some(Err(e))) => {
+                self.done = true;
+                self.sleep = None;
+                Poll::Ready(Some(Err(io::Error::other(e))))
+            }
+            Poll::Pending => {
+                if self.sleep.is_none() {
+                    self.sleep = Some(Box::pin(tokio::time::sleep(self.idle)));
                 }
-                Poll::Pending => Poll::Pending,
-            },
+                match self.sleep.as_mut().unwrap().as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        self.done = true;
+                        Poll::Ready(Some(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "client upload idle timeout",
+                        ))))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
         }
     }
 
@@ -308,7 +318,9 @@ struct IdleTimeoutBody<B> {
     _permit: OwnedSemaphorePermit,
     _stop: tokio::sync::oneshot::Sender<()>,
     idle: Duration,
-    sleep: Pin<Box<tokio::time::Sleep>>,
+    /// Idle timer, armed only while the inner body is pending; any Ready
+    /// disarms it, so a slow client never counts as upstream idle time.
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Optional whole-exchange deadline, started when `forward` began.
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Set once the stream ended (frame None), timed out, or hit the
@@ -329,7 +341,7 @@ impl<B> IdleTimeoutBody<B> {
             _permit: permit,
             _stop: stop,
             idle,
-            sleep: Box::pin(tokio::time::sleep(idle)),
+            sleep: None,
             deadline,
             done: false,
         }
@@ -361,36 +373,43 @@ where
             ))));
         }
         match Pin::new(&mut self.inner).poll_frame(cx) {
-            // A completed stream ends for good; the timer is left alone.
+            // A completed stream ends for good; the timer is disarmed.
             Poll::Ready(None) => {
                 self.done = true;
+                self.sleep = None;
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => {
                 self.done = true;
+                self.sleep = None;
                 Poll::Ready(None)
             }
-            // A frame error ends the stream for good; the timer is left
-            // alone, like a clean end.
+            // A frame error ends the stream for good; the timer is
+            // disarmed, like a clean end.
             Poll::Ready(Some(Err(e))) => {
                 self.done = true;
+                self.sleep = None;
                 Poll::Ready(Some(Err(io::Error::other(e))))
             }
             Poll::Ready(frame) => {
-                let deadline = tokio::time::Instant::now() + self.idle;
-                self.sleep.as_mut().reset(deadline);
+                self.sleep = None;
                 Poll::Ready(frame.map(|r| r.map_err(io::Error::other)))
             }
-            Poll::Pending => match self.sleep.as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    self.done = true;
-                    Poll::Ready(Some(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "upstream body idle timeout",
-                    ))))
+            Poll::Pending => {
+                if self.sleep.is_none() {
+                    self.sleep = Some(Box::pin(tokio::time::sleep(self.idle)));
                 }
-                Poll::Pending => Poll::Pending,
-            },
+                match self.sleep.as_mut().unwrap().as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        self.done = true;
+                        Poll::Ready(Some(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "upstream body idle timeout",
+                        ))))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
         }
     }
 
@@ -411,10 +430,13 @@ mod tests {
     use hyper::body::Bytes;
     use std::collections::VecDeque;
 
-    /// A scripted body: yields `frames` in order, then either ends or
-    /// pends forever.
+    /// A scripted body: yields `frames` in order, with `pause` Pending
+    /// polls before each frame after the first, then either ends or pends
+    /// forever.
     struct FakeBody {
         frames: VecDeque<Result<Frame<Bytes>, io::Error>>,
+        pause: usize,
+        pendings: usize,
         pending_after: bool,
     }
 
@@ -422,6 +444,22 @@ mod tests {
         fn of(frames: Vec<Result<Frame<Bytes>, io::Error>>, pending_after: bool) -> Self {
             FakeBody {
                 frames: frames.into(),
+                pause: 0,
+                pendings: 0,
+                pending_after,
+            }
+        }
+
+        /// Like `of`, but `n` Pending polls before each frame after the first.
+        fn pausing(
+            frames: Vec<Result<Frame<Bytes>, io::Error>>,
+            n: usize,
+            pending_after: bool,
+        ) -> Self {
+            FakeBody {
+                frames: frames.into(),
+                pause: n,
+                pendings: 0,
                 pending_after,
             }
         }
@@ -435,8 +473,15 @@ mod tests {
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
         ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+            if self.pendings > 0 && !self.frames.is_empty() {
+                self.pendings -= 1;
+                return Poll::Pending;
+            }
             match self.frames.pop_front() {
-                Some(f) => Poll::Ready(Some(f)),
+                Some(f) => {
+                    self.pendings = self.pause;
+                    Poll::Ready(Some(f))
+                }
                 None if self.pending_after => Poll::Pending,
                 None => Poll::Ready(None),
             }
@@ -588,6 +633,95 @@ mod tests {
             }
             other => panic!("expected deadline error, got {other:?}"),
         }
+        assert!(b.frame().await.is_none());
+    }
+
+    /// The idle timer runs only while the body is being polled and the
+    /// inner is pending: a pause longer than `idle` between polls is
+    /// backpressure, not idle (review 9, finding 3).
+    #[tokio::test]
+    async fn request_body_backpressure_is_not_idle() {
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let mut b = RequestBody::new(
+            FakeBody::pausing(vec![data_frame("a"), data_frame("b")], 1, false),
+            rx,
+            Duration::from_millis(50),
+        );
+        assert_eq!(
+            b.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .as_ref(),
+            b"a"
+        );
+        // Longer than `idle` with no polls at all.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // A brief Pending must not fire an already-expired timer.
+        std::future::poll_fn(|cx| match Pin::new(&mut b).poll_frame(cx) {
+            Poll::Pending => Poll::Ready(()),
+            other => panic!("expected Pending, got {other:?}"),
+        })
+        .await;
+        let f = tokio::time::timeout(Duration::from_secs(2), b.frame())
+            .await
+            .expect("second frame never arrived")
+            .expect("idle timeout fired")
+            .unwrap();
+        assert_eq!(f.into_data().unwrap().as_ref(), b"b");
+        assert!(b.frame().await.is_none());
+    }
+
+    /// Same backpressure-is-not-idle check for the upstream body wrapper.
+    #[tokio::test]
+    async fn idle_body_backpressure_is_not_idle() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut b = IdleTimeoutBody::new(
+            FakeBody::pausing(vec![data_frame("a"), data_frame("b")], 1, false),
+            permit(),
+            Duration::from_millis(50),
+            tx,
+            None,
+        );
+        assert_eq!(
+            b.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .as_ref(),
+            b"a"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        std::future::poll_fn(|cx| match Pin::new(&mut b).poll_frame(cx) {
+            Poll::Pending => Poll::Ready(()),
+            other => panic!("expected Pending, got {other:?}"),
+        })
+        .await;
+        let f = tokio::time::timeout(Duration::from_secs(2), b.frame())
+            .await
+            .expect("second frame never arrived")
+            .expect("idle timeout fired")
+            .unwrap();
+        assert_eq!(f.into_data().unwrap().as_ref(), b"b");
+        assert!(b.frame().await.is_none());
+    }
+
+    /// An error frame ends the request body for good (the 9.5b fix
+    /// applied here too).
+    #[tokio::test]
+    async fn request_body_error_ends_stream() {
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let fake = FakeBody::of(
+            vec![Err(io::Error::other("boom")), data_frame("unreachable")],
+            false,
+        );
+        let mut b = RequestBody::new(fake, rx, Duration::from_secs(60));
+        assert!(b.frame().await.unwrap().is_err());
+        assert!(b.frame().await.is_none());
         assert!(b.frame().await.is_none());
     }
 }

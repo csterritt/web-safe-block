@@ -480,6 +480,22 @@ mod tests {
     }
 
     #[test]
+    fn debug_redacts_edge_secret() {
+        let secret = "correct-horse-secret-0123456789abcdef!!";
+        let s = load_str(&replace(
+            "edge_secret",
+            &format!("edge_secret = \"{secret}\""),
+        ))
+        .unwrap();
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains(secret), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        // An empty secret prints <empty>, never a blank-looking value.
+        let s = load_str(&replace("edge_secret", "edge_secret = \"\"")).unwrap();
+        assert!(format!("{s:?}").contains("<empty>"));
+    }
+
+    #[test]
     fn absolute_users_db_kept() {
         let s = load_str(&replace("users_db", "users_db = \"/var/lib/wsb/users.db\"")).unwrap();
         assert_eq!(s.users_db, Path::new("/var/lib/wsb/users.db"));

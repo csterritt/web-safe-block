@@ -124,11 +124,15 @@ pub(crate) fn is_reserved_path(path: &str) -> bool {
 
 /// Sanitize a `next` redirect target; falls back to `/`.
 pub(crate) fn sanitize_next(next: &str) -> String {
+    // Only the path part decides reservedness: a `__wsb` segment inside a
+    // query or fragment is harmless, and a query/fragment must not be able
+    // to hide one in the path.
+    let path = next.split(['?', '#']).next().unwrap_or(next);
     let ok = next.len() <= 2048
         && next.starts_with('/')
         && !next.starts_with("//")
         && !next.starts_with("/\\")
-        && !is_reserved_path(next)
+        && !is_reserved_path(path)
         && next.bytes().all(|b| b.is_ascii_graphic());
     if ok {
         next.to_string()
@@ -138,8 +142,9 @@ pub(crate) fn sanitize_next(next: &str) -> String {
 }
 
 /// Bytes as lowercase hex: the stored format for salts, session tokens and
-/// pass-phrase hashes. The two test copies (users.rs KAT, tests/proxy.rs
-/// `sha256_hex`) are deliberately independent oracles — don't merge them.
+/// pass-phrase hashes. The two test copies (users.rs KAT,
+/// tests/common/mod.rs `sha256_hex`) are deliberately independent oracles
+/// — don't merge them.
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -737,6 +742,13 @@ mod tests {
         assert_eq!(sanitize_next("http://x"), "/");
         assert_eq!(sanitize_next(""), "/");
         assert_eq!(sanitize_next("/__wsb/login"), "/");
+        // A query or fragment cannot hide a reserved path segment, and a
+        // reserved-looking query value is harmless.
+        assert_eq!(sanitize_next("/__wsb?x=1"), "/");
+        assert_eq!(sanitize_next("/a/__wsb#frag"), "/");
+        assert_eq!(sanitize_next("/%5f%5fwsb?a=1"), "/");
+        assert_eq!(sanitize_next("/page?q=%25252525"), "/page?q=%25252525");
+        assert_eq!(sanitize_next("/search?ref=/__wsb"), "/search?ref=/__wsb");
         assert_eq!(sanitize_next("/a\nb"), "/");
         assert_eq!(sanitize_next("/%C3%A9"), "/%C3%A9", "encoded form stays");
         assert_eq!(sanitize_next("/é"), "/");

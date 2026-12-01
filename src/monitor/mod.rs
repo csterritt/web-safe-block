@@ -64,15 +64,19 @@ pub enum EventKind {
     Logout,
     /// The session could not be durably revoked; it remains valid.
     LogoutError,
-    /// Cross-site POST to a `/__wsb/` endpoint; rejected unchanged.
+    /// Cross-site POST to a `/__wsb/` endpoint, or any request refused
+    /// for a missing or wrong edge-secret header; rejected unchanged.
     Forbidden,
     /// Authenticated request forwarded upstream.
     Proxied,
-    /// Authenticated request asked for a protocol upgrade; refused with 501.
+    /// Authenticated request asking for a protocol upgrade (an `Upgrade`
+    /// header or a CONNECT request); refused with 501.
     Upgrade,
     /// Request for /robots.txt; answered by the gate.
     Robots,
-    /// Request for an unknown path under `/__wsb/`.
+    /// Request for a path with a `__wsb` segment — any position, case, or
+    /// percent-encoding (up to 4 decode rounds), including an unknown
+    /// `/__wsb/` endpoint.
     Reserved,
     /// Anything else, e.g. wrong method or malformed login form.
     Other,
@@ -102,7 +106,7 @@ impl FromStr for MonitorAddr {
         let addr: SocketAddr = s
             .parse()
             .map_err(|_| format!("monitor_addr is not a valid address or unix:/path: {s:?}"))?;
-        if !addr.ip().is_loopback() {
+        if !addr.ip().to_canonical().is_loopback() {
             return Err(format!(
                 "monitor_addr must be a loopback address, got {addr}"
             ));
@@ -219,7 +223,7 @@ pub fn bind_monitor(addr: &MonitorAddr) -> io::Result<(MonitorListener, MonitorG
         MonitorAddr::Tcp(a) => {
             // from_str enforces this already; repeat it so a library caller
             // building the enum directly cannot publish a remote monitor.
-            if !a.ip().is_loopback() {
+            if !a.ip().to_canonical().is_loopback() {
                 return Err(io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("monitor_addr must be a loopback address, got {a}"),
@@ -297,5 +301,15 @@ mod tests {
         assert_eq!(t, "ab");
         assert_eq!(truncate_at(s, 6).0, "ab\u{1f600}");
         assert_eq!(truncate_at("", 0), ("".to_string(), false));
+    }
+
+    #[test]
+    fn monitor_addr_requires_canonical_loopback() {
+        assert!("127.0.0.1:8081".parse::<MonitorAddr>().is_ok());
+        assert!("[::1]:8081".parse::<MonitorAddr>().is_ok());
+        // An IPv4-mapped IPv6 loopback folds to plain loopback.
+        assert!("[::ffff:127.0.0.1]:8081".parse::<MonitorAddr>().is_ok());
+        assert!("1.2.3.4:8081".parse::<MonitorAddr>().is_err());
+        assert!("[::ffff:8.8.8.8]:8081".parse::<MonitorAddr>().is_err());
     }
 }
