@@ -6,19 +6,19 @@ _Question status: **0 open · 25 resolved**._
 
 ## One paragraph
 
-web-safe-block is a small Rust program that parks itself in front of a web server you don't fully trust. The internet reaches only its public port (through a TLS terminator such as Cloudflare Tunnel); it answers every request with a small login form until someone submits a user name and pass phrase that verifies against `users.db` — then it mints a session cookie (persisted as a hash in `users.db`) and becomes a plain reverse proxy to the protected app on loopback. A second, loopback-only port streams one JSON line per request to a single watcher. v1 answers protocol upgrades with a 501 instead of relaying them, and sessions survive a restart.
+web-safe-block is a small Rust program that parks itself in front of a web server you don't fully trust. The internet reaches only its public port (through a TLS terminator such as Cloudflare Tunnel); it answers every request with a small login form until someone submits a user name and pass phrase that verifies against `users.db` — then it mints a session cookie (persisted as a hash in `users.db`) and becomes a plain reverse proxy to the protected app on loopback or a unix socket. A separate local monitor endpoint — a unix socket by default, loopback TCP if configured — streams one JSON line per request to a single watcher. v1 answers protocol upgrades with a 501 instead of relaying them, and sessions survive a restart.
 
 ## Decisions locked
 
 | Axis | Decision | ADR |
 |---|---|---|
-| Runtime | Rust + axum/hyper on one tokio runtime; a plain OS thread runs the monitor | — |
+| Runtime | Rust + axum/hyper on one tokio runtime; the monitor accepts on its own OS thread and serves clients on further threads | — |
 | Credential | User name + pass phrase; names are 1–64 printable ASCII, matched case-insensitively | [0001](./adr/0001-phrase-is-the-credential.md) |
 | Phrase storage | Per-user salted Argon2id (12 MiB, t=3, p=1, 32-byte out) of the normalized phrase, looked up by user name — unknown names still cost one hash against a dummy salt; ≥20 chars + digit + punctuation enforced at add time | [0001](./adr/0001-phrase-is-the-credential.md) |
 | Sessions | Write-through to a sessions table in users.db (SHA-256 of the token only), in-memory map as cache, 3/user and 10k total with earliest-created evicted; the db write lands before the map mutates; reload at startup and on the 60s purge tick picks up remove-user and re-enforces the caps (excess rows deleted, map swapped in only after); PRAGMA user_version stamps the schema — a db at another version is refused | [0006](./adr/0006-sessions-persisted.md) |
 | Hash work | Argon2 runs are serialized through hash_slot on the blocking pool — at most one ~12 MiB hash at a time | — |
 | Client IP | CF-Connecting-IP is trusted only when the request carries one matching x-wsb-edge-auth (edge_secret set — a Transform-Rule-stamped shared secret; the peer no longer matters) or, with edge_secret = "", when the TCP peer is loopback — a trust any local process can claim. Duplicate CF-Connecting-IP values fail closed to the peer; IPv6 values are canonicalized. serve warns while edge_secret is empty | [0003](./adr/0003-trusted-edge-header.md) |
-| Config | Every setting required; unknown keys rejected; relative users_db resolves against the config file; session_ttl_secs bounded to 1s–10y | [0004](./adr/0004-strict-config.md) |
+| Config | Every setting required; unknown keys rejected; relative users_db and unix monitor_addr paths resolve against the config file; session_ttl_secs bounded to 1s–10y | [0004](./adr/0004-strict-config.md) |
 | Monitor | One JSON-lines client at a time; TCP requires a pass phrase (argon2id hash in monitor-passphrase next to the config), unix socket (0600 — the default, unix:monitor.sock next to the config) enforces it if present; web-safe-block monitor streams it; queue bounded by count and ~4 MiB, oldest overwritten | [0005](./adr/0005-one-monitor.md) |
 | Upstream | http:// (no path) or unix:/absolute/path socket — the protected app stays on the same machine | — |
 | Reserved paths | any path segment that percent-decodes to __wsb (any case, any position) is never forwarded — decoding repeats on the whole path (up to 4 rounds, encoded %2f/%5c separators count; deeper nesting fails closed as reserved); cross-site POSTs to /__wsb/ endpoints are rejected | — |
@@ -49,7 +49,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 3. **The session table** — A correct phrase mints a token; the cookie is your ticket from then on. _(adds S)_
 4. **Through to the app** — Once you're known, the gate rewrites and forwards — the app never sees the login dance. _(adds F, UP)_
 5. **Slowing down guessing** — Wrong phrase? Ten tries per quarter-hour per client — and each miss costs a second. _(adds R)_
-6. **Watching the door** — Every request leaves a one-line trace on a loopback port. _(adds EQ, MO)_
+6. **Watching the door** — Every request leaves a one-line trace on the local monitor endpoint. _(adds EQ, MO)_
 7. **Running it** — Seven commands: write-config, add-user, remove-user, list-users, set-monitor-passphrase, monitor, serve. _(adds OP, C)_
 8. **Not switched on** — Designed for, not built. _(adds WS)_
 9. **The whole system** — Everything at once, for free exploration.
@@ -70,7 +70,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 1. **Ask** — GET any path — gets the login form back until logged in.
 2. **Submit** — POST the user name and phrase to /__wsb/login.
-3. **Carry** — Browser sends wsb_session automatically on later requests.
+3. **Carry** — Browser sends the session cookie automatically on later requests.
 
 #### T · TLS terminator
 
@@ -113,7 +113,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 - ~~**Q-G1** Should GET /__wsb/logout end the session?~~ ✓ No — GET shows a confirm form; only POST destroys the session, and cross-site POSTs are rejected (review-1 finding 5, fixed).
 - ~~**Q-G2** Cross-site POST checks fall back to Origin only when Sec-Fetch-Site is absent; a client sending neither is allowed through. Keep that posture?~~ ✓ No, option B: fail closed — a POST to /__wsb/login or /__wsb/logout with neither Sec-Fetch-Site nor Origin gets 403 forbidden; every supported browser sends Origin on POST, and scripted clients must add one of the headers (2026-11-21).
 - ~~**Q-G3** A client that disconnects mid-login drops the hash_slot guard while its Argon2 run continues — rapid resets can stack many 12 MiB hashes in parallel and OOM the box. Move an owned guard inside the blocking task?~~ ✓ Fixed — owned hash_slot (and session_writes) guards now move inside the blocking closures, so a cancelled request cannot release them early; at most 32 logins may queue for the slot, extras get 503 login_busy (review-4 finding 1, fixed).
-- ~~**Q-G4** A non-UTF-8 byte in any sibling cookie makes parse_cookies skip the whole Cookie header — a valid wsb_session is ignored (lockout loop) and logout then revokes nothing server-side. Parse cookies on raw bytes like strip_session_cookie does?~~ ✓ Fixed — session_tokens parses Cookie headers on raw bytes, matching wsb_session by name and keeping only UTF-8 values (review-4 finding 3, fixed).
+- ~~**Q-G4** A non-UTF-8 byte in any sibling cookie makes parse_cookies skip the whole Cookie header — a valid wsb_session is ignored (lockout loop) and logout then revokes nothing server-side. Parse cookies on raw bytes like strip_session_cookie does?~~ ✓ Fixed — session_tokens parses Cookie headers on raw bytes, matching the configured session-cookie name and keeping only UTF-8 values (review-4 finding 3, fixed).
 
 #### S · Session table
 
@@ -193,7 +193,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 2. **Scrub** — Session cookie out; hop-by-hop out; client forwarding headers out.
 3. **Stamp** — Write X-Forwarded-For/-Proto/-Host from verified values.
 4. **Send** — 10s connect timeout, 60s to response headers; else 502/504; cap 256 concurrent, else 503.
-5. **Return** — Strip hop-by-hop on the way back; drop any wsb_session Set-Cookie.
+5. **Return** — Strip hop-by-hop on the way back; drop any session-cookie Set-Cookie under either name.
 
 **Questions.**
 
@@ -224,23 +224,23 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **In one line.** The person with shell access who owns the box.
 
-**What it does.** You, on the machine itself: writing the config, adding users by piping lines, starting the server, and optionally tailing the monitor with netcat.
+**What it does.** You, on the machine itself: writing the config, adding users by piping lines, starting the server, and tailing the monitor with the built-in monitor command.
 
-**How it's built.** Everything is one binary: `web-safe-block write-config | add-user | remove-user | list-users | set-monitor-passphrase | monitor | serve`, plus `-c path` for a non-default `config.toml`. Watching is `web-safe-block monitor`, which answers auth_required itself (nc still works on TCP).
+**How it's built.** Everything is one binary: `web-safe-block write-config | add-user | remove-user | list-users | set-monitor-passphrase | monitor | serve`, plus `-c path` for a non-default `config.toml`. Watching is `web-safe-block monitor`, which answers auth_required when challenged (nc still works on TCP).
 
 **Steps in execution.**
 
 1. **Configure** — write-config emits a commented config.toml; refuses to overwrite.
 2. **Populate** — add-user reads "name pass phrase…" lines from stdin.
 3. **Maintain** — list-users shows names + admin flags; remove-user NAME deletes the user and their sessions.
-4. **Run** — serve binds the public port and the monitor port.
+4. **Run** — serve binds the public port and the monitor endpoint.
 5. **Watch** — web-safe-block monitor answers auth_required (TTY echo-off or piped stdin) and streams the events to stdout.
 
 #### C · CLI & config
 
-**In one line.** Six commands and one strict config file.
+**In one line.** Seven commands and one strict config file.
 
-**What it does.** The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; set-monitor-passphrase stores the monitor pass phrase; serve runs everything. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.
+**What it does.** The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; set-monitor-passphrase stores the monitor pass phrase; monitor tails the event stream; serve runs everything. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.
 
 **How it's built.** `src/main.rs` + `src/settings.rs`. Thirteen settings, **all required, unknown keys denied**: users_db, listen_addr (a literal IP:port), edge_secret ("" = loopback trust; set = ≥32 printable chars, one matching X-WSB-Edge-Auth per request else 403, and CF-Connecting-IP trusted regardless of peer), upstream, front_page_message, session_ttl_secs (1s–10y), cookie_secure, monitor_addr (unix socket created 0600 — default unix:monitor.sock resolved next to the config — or loopback TCP), monitor_queue_len (≥1), max_header_size (1024–max_buf_size), max_buf_size (≥8192), max_connections (≥1), upstream_max_buf_size (≥8192 — a response header block that doesn't fit is cut off with 502). Relative users_db resolves against the config file's directory, as does the fixed-name `monitor-passphrase` file (an argon2id:salt:hash line — strictly a 32-lowercase-hex salt plus a 64-lowercase-hex hash, written atomically 0600 — **a TCP monitor_addr refuses to start without it**; a unix socket enforces it only when present). config.toml itself is written **mode 0600** — it can hold the edge secret — and any file these commands open that is group/other-accessible earns a stderr warning, never a chmod.
 
@@ -251,8 +251,8 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 3. **remove-user NAME** — Deletes the row and its sessions in one transaction; errors if the name is not found.
 4. **list-users** — Print user_name + is_admin, sorted by name.
 5. **set-monitor-passphrase** — Read one phrase line from stdin; write its argon2id hash to monitor-passphrase (0600, atomic rename).
-6. **monitor** — Connect to monitor_addr (unix or TCP); answer auth_required (TTY echo-off or piped stdin); stream events to stdout.
-7. **serve** — Load config + users.db (must exist, be current schema, and be non-empty) + monitor pass phrase file; bind the public port and the monitor.
+6. **monitor** — Connect to monitor_addr (unix or TCP); answer auth_required when challenged (TTY echo-off or piped stdin); stream events to stdout.
+7. **serve** — Load config + users.db (must exist, be current schema, and be non-empty) + any monitor pass phrase file; bind the public port and the monitor.
 
 **Questions.**
 
@@ -276,17 +276,17 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 - ~~**Q-Q1** Events overwritten while no monitor is connected vanish silently — should that count be surfaced to the next monitor?~~ ✓ Yes — every eviction with no monitor attached is counted as dropped_unseen in in-memory per-UTC-day security counters (logins won/lost, unauthenticated non-root probes, rate-limited, globally throttled, login_busy, forbidden, reserved, other, login/logout errors, monitor auth failures); a new monitor first receives the last 7 days as daily_counts lines, and a connected monitor gets each day's final line at 00:00 UTC (2026-11-23).
 
-#### M · Monitor port
+#### M · Monitor endpoint
 
-**In one line.** One authenticated local client at a time gets the live JSON-lines feed.
+**In one line.** One local client at a time gets the live JSON-lines feed.
 
-**What it does.** A peephole for the operator: connect with `web-safe-block monitor`, answer auth_required with the monitor pass phrase, and watch one JSON line per request scroll by. Only one watcher at a time; a second authenticated connection is told it is busy and hung up.
+**What it does.** A peephole for the operator: connect with `web-safe-block monitor`, answer auth_required when the server asks for a monitor pass phrase, and watch one JSON line per request scroll by. Only one watcher at a time; a second connection that completes any required auth is told it is busy and hung up.
 
 **How it's built.** Plain listener on `monitor_addr` (**canonical loopback enforced in config** (v4-mapped v6 folds), or `unix:path.sock` (a relative path resolves next to the config; a path beyond sun_path, ~104–108 B minus 4 for the lock-dir temp name, is refused) — bound inside a lock dir `.<name>` next to it (flock-held for the instance's life, so a second `serve` is refused before it can touch a live socket; a pre-existing one must be mode 0700 and owned by the gate's uid or the bind is refused; entries that vanish mid-bind under a racing cleanup retry rather than fail), chmod 0600, hard-linked into place no-clobber; a stale socket is replaced after a **2s liveness probe** (a connect that must answer — a full backlog fails closed), a live one is refused, a group/other-writable parent directory earns a warning, and a clean shutdown unlinks socket and lock dir) on its own OS thread; each client is served on a further thread, writes timing out at 30s and client input discarded. When a pass phrase is configured (**required for TCP**, optional on a unix socket), the client first gets `{"kind":"auth_required"}` and must send the phrase on one line (≤1024 B **excluding the LF/CRLF terminator**, 15 s deadline) — only then does the slot check happen, so **an unauthenticated connection never holds the stream**; failures get a 1 s delay, `{"error":"authentication failed"}`, and the `monitor_auth_failed` daily counter, and at most 4 connections may sit in the auth step (`{"error":"too many pending monitor connections"}` beyond that). A **failure budget of 20 per 15 minutes** across all connections refuses further attempts — even a correct phrase — until it drains (any local process can lock out a real monitor this way, which is one more reason to prefer the unix socket). The Argon2 check shares the login `hash_slot` via `MonitorAuth` in `src/monitor_auth.rs`. Second clients get `{"error":"another monitor is already connected"}` — **never the counters**. On connect the client first receives one `daily_counts` line per retained UTC day (up to 7, oldest first); while it stays connected, each day that ends at 00:00 UTC is pushed with `"final":true`. Once a client half-closes, a `heartbeat` line every 10s probes for gone-aways — a reset frees the slot.
 
 **Steps in execution.**
 
-1. **Accept** — TCP or unix socket (created 0600 in its flock-held .<name> lock dir, hard-linked in); ≤4 pending-auth connections.
+1. **Accept** — TCP or unix socket (created 0600 in its flock-held .<name> lock dir, hard-linked in); ≤4 pending-auth connections when auth is configured.
 2. **Auth** — Send auth_required; read one phrase line (≤1024 B, 15 s); verify under the shared Argon2 slot; wrong/late → 1 s delay + authentication failed + monitor_auth_failed.
 3. **Slot** — After a good phrase: try_connect or send the busy error and close.
 4. **Report** — Write the retained days' daily_counts lines first.
@@ -331,21 +331,21 @@ Payload shapes are what the design implies, not measured traffic.
 | 4 | G → U | SELECT by user_name + Argon2id verify | `{"user_name":"chris"}` |
 | 5 | U → G | user row | `{"user_name":"chris","is_admin":false}` |
 | 6 | G → S | insert session (users.db first, then map) | `{"token":"9f3a…(32B hex)","stored":"sha256(9f3a…)","user":"chris","created":"<unix µs>","ttl_secs":15552000}` |
-| 7 | G → CF | 303 + Set-Cookie | `{"set_cookie":"wsb_session=9f3a…; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000; Secure"}` |
+| 7 | G → CF | 303 + Set-Cookie | `{"set_cookie":"__Host-wsb_session=9f3a…; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000; Secure"}` |
 | 8 | CF → BR | redirect | `{"status":303,"location":"/"}` |
 
 ### A proxied request
 
 | # | From → To | Packet | Representative payload |
 |---|---|---|---|
-| 1 | BR → CF | GET /app + cookie | `{"cookie":"wsb_session=9f3a…"}` |
+| 1 | BR → CF | GET /app + cookie | `{"cookie":"__Host-wsb_session=9f3a…"}` |
 | 2 | CF → G | http + client IP | `{"headers":{"cf-connecting-ip":"203.0.113.9"}}` |
 | 3 | G → S | token valid? | `{"token":"9f3a…"}` |
 | 4 | S → G | user | `{"user":"chris","ok":true}` |
-| 5 | G → F | forward | `{"note":"wsb_session + hop-by-hop stripped"}` |
+| 5 | G → F | forward | `{"note":"session cookies + hop-by-hop stripped"}` |
 | 6 | F → UP | GET /app | `{"headers":{"x-forwarded-for":"203.0.113.9","x-forwarded-proto":"https"}}` |
 | 7 | UP → F | response | `{"status":200}` |
-| 8 | F → G | response | `{"status":200,"note":"Cache-Control → private; wsb_session Set-Cookie dropped"}` |
+| 8 | F → G | response | `{"status":200,"note":"Cache-Control → private; session-cookie Set-Cookie dropped"}` |
 | 9 | G → BR | response via tunnel | `{"kind":"proxied","status":200}` |
 
 ### A failed login
@@ -366,13 +366,13 @@ Payload shapes are what the design implies, not measured traffic.
 | 1 | BR → G | POST /__wsb/logout | `{"headers":{"sec-fetch-site":"same-origin"}}` |
 | 2 | G → S | remove minted-shaped tokens — only if one is in the sessions map (no cookie or no live session → skip db) | `{"token":"9f3a…"}` |
 | 3 | S → G | gone (users.db, then map) | `{"user":"chris"}` |
-| 4 | G → BR | 303 + cookie cleared | `{"set_cookie":"wsb_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure"}` |
+| 4 | G → BR | 303 + cookie cleared | `{"set_cookie":"__Host-wsb_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure"}` |
 
 ### Tailing the monitor
 
 | # | From → To | Packet | Representative payload |
 |---|---|---|---|
-| 1 | OP → MO | nc + pass phrase | `{"auth":"auth_required → slot"}` |
+| 1 | OP → MO | web-safe-block monitor | `{"auth":"auth_required → slot"}` |
 | 2 | BR → G | any request | `{"method":"POST","path":"/__wsb/login"}` |
 | 3 | G → EQ | push event | `{"kind":"login_succeeded","status":303,"ip":"203.0.113.9","user":"chris"}` |
 | 4 | EQ → MO | JSON line | `{"seq":4,"time":"2026-11-17T18:40:01Z"}` |
@@ -387,7 +387,7 @@ Reference by ID. ✓ resolved (with date) · otherwise open.
 - ~~**Q-G1**~~ (G) ✓ No — GET shows a confirm form; only POST destroys the session, and cross-site POSTs are rejected (review-1 finding 5, fixed).
 - ~~**Q-G2**~~ (G) ✓ No, option B: fail closed — a POST to /__wsb/login or /__wsb/logout with neither Sec-Fetch-Site nor Origin gets 403 forbidden; every supported browser sends Origin on POST, and scripted clients must add one of the headers (2026-11-21).
 - ~~**Q-G3**~~ (G) ✓ Fixed — owned hash_slot (and session_writes) guards now move inside the blocking closures, so a cancelled request cannot release them early; at most 32 logins may queue for the slot, extras get 503 login_busy (review-4 finding 1, fixed).
-- ~~**Q-G4**~~ (G) ✓ Fixed — session_tokens parses Cookie headers on raw bytes, matching wsb_session by name and keeping only UTF-8 values (review-4 finding 3, fixed).
+- ~~**Q-G4**~~ (G) ✓ Fixed — session_tokens parses Cookie headers on raw bytes, matching the configured session-cookie name and keeping only UTF-8 values (review-4 finding 3, fixed).
 - ~~**Q-S1**~~ (S) ✓ Persisted — write-through to the sessions table in users.db, hashes only, reload at startup and on the purge tick (ADR 0006, 2026-11).
 - ~~**Q-S2**~~ (S) ✓ Yes — up to 60s is accepted; restart serve after remove-user to drop the sessions immediately (2026-11-23).
 - ~~**Q-S3**~~ (S) ✓ Fixed — login, logout and the purger move the owned session_writes guard into the blocking closure, which also performs the map mutation on success (review-4 finding 1, fixed).
@@ -419,11 +419,12 @@ Reference by ID. ✓ resolved (with date) · otherwise open.
 ```
 web-safe-block/
   src/
-    main.rs       commands: write-config · add-user · remove-user · list-users · serve
+    main.rs       commands: write-config · add-user · remove-user · list-users · set-monitor-passphrase · monitor · serve
     lib.rs        crate root: module wiring + re-exports
     app.rs        router, record_event middleware, 60s purger
     auth.rs       login/logout handlers
     server.rs     accept loop: header-read + write-stall timeouts, connection cap, drain deadline
+    upstream.rs   upstream setting parser + unix-socket connector
     proxy.rs      session check, 501 on upgrade, forwarder
     sessions.rs   session table ops + token minting
     rate_limit.rs per-IP failure ledger ops

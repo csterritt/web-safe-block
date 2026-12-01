@@ -9,11 +9,11 @@ export const META = {
   outDir: '.',                            // generated files land in Notes/atlas/, next to this source
   stats: [
     { k: 'System', v: 'rust · axum 0.8 + hyper 1' },
-    { k: 'Source', v: '~2,900 LOC · ~3,300 tests' },
+    { k: 'Source', v: '~10.9k src LOC · 230 tests' },
     { k: 'Seats', v: '1 public port · 1 monitor' },
   ],
   intro: `_**This file is the living source of truth for the design.** The interactive atlas (\`atlas.html\`) is built from the same data; edit this file and rebuild, never the outputs._`,
-  onePara: `web-safe-block is a small Rust program that parks itself in front of a web server you don't fully trust. The internet reaches only its public port (through a TLS terminator such as Cloudflare Tunnel); it answers every request with a small login form until someone submits a user name and pass phrase that verifies against \`users.db\` — then it mints a session cookie (persisted as a hash in \`users.db\`) and becomes a plain reverse proxy to the protected app on loopback. A second, loopback-only port streams one JSON line per request to a single watcher. v1 answers protocol upgrades with a 501 instead of relaying them, and sessions survive a restart.`,
+  onePara: `web-safe-block is a small Rust program that parks itself in front of a web server you don't fully trust. The internet reaches only its public port (through a TLS terminator such as Cloudflare Tunnel); it answers every request with a small login form until someone submits a user name and pass phrase that verifies against \`users.db\` — then it mints a session cookie (persisted as a hash in \`users.db\`) and becomes a plain reverse proxy to the protected app on loopback or a unix socket. A separate local monitor endpoint — a unix socket by default, loopback TCP if configured — streams one JSON line per request to a single watcher. v1 answers protocol upgrades with a 501 instead of relaying them, and sessions survive a restart.`,
   costModel: [
     'Bounds, not dollars — this is one process on one box. Every in-memory structure is capped:',
     '',
@@ -35,11 +35,12 @@ export const META = {
   weOwn: 'the gate: user-name + pass-phrase login, persisted sessions (write-through to users.db behind an in-memory map), the per-IP throttle, header scrub + forwarding-header rebuild, the bounded event queue and monitor thread, strict config loading, and the users.db schema plus pass-phrase strength policy.',
   filesystem: `web-safe-block/
   src/
-    main.rs       commands: write-config · add-user · remove-user · list-users · serve
+    main.rs       commands: write-config · add-user · remove-user · list-users · set-monitor-passphrase · monitor · serve
     lib.rs        crate root: module wiring + re-exports
     app.rs        router, record_event middleware, 60s purger
     auth.rs       login/logout handlers
     server.rs     accept loop: header-read + write-stall timeouts, connection cap, drain deadline
+    upstream.rs   upstream setting parser + unix-socket connector
     proxy.rs      session check, 501 on upgrade, forwarder
     sessions.rs   session table ops + token minting
     rate_limit.rs per-IP failure ledger ops
@@ -56,13 +57,13 @@ export const META = {
 
 // Decisions render as the SYSTEM.md table and the last chapter's "Decisions locked" list.
 export const DECISIONS = [
-  { axis: 'Runtime', decision: 'Rust + axum/hyper on one tokio runtime; a plain OS thread runs the monitor', adr: '—' },
+  { axis: 'Runtime', decision: 'Rust + axum/hyper on one tokio runtime; the monitor accepts on its own OS thread and serves clients on further threads', adr: '—' },
   { axis: 'Credential', decision: 'User name + pass phrase; names are 1–64 printable ASCII, matched case-insensitively', adr: '[0001](./adr/0001-phrase-is-the-credential.md)' },
   { axis: 'Phrase storage', decision: 'Per-user salted Argon2id (12 MiB, t=3, p=1, 32-byte out) of the normalized phrase, looked up by user name — unknown names still cost one hash against a dummy salt; ≥20 chars + digit + punctuation enforced at add time', adr: '[0001](./adr/0001-phrase-is-the-credential.md)' },
   { axis: 'Sessions', decision: 'Write-through to a sessions table in users.db (SHA-256 of the token only), in-memory map as cache, 3/user and 10k total with earliest-created evicted; the db write lands before the map mutates; reload at startup and on the 60s purge tick picks up remove-user and re-enforces the caps (excess rows deleted, map swapped in only after); PRAGMA user_version stamps the schema — a db at another version is refused', adr: '[0006](./adr/0006-sessions-persisted.md)' },
   { axis: 'Hash work', decision: 'Argon2 runs are serialized through hash_slot on the blocking pool — at most one ~12 MiB hash at a time', adr: '—' },
   { axis: 'Client IP', decision: 'CF-Connecting-IP is trusted only when the request carries one matching x-wsb-edge-auth (edge_secret set — a Transform-Rule-stamped shared secret; the peer no longer matters) or, with edge_secret = "", when the TCP peer is loopback — a trust any local process can claim. Duplicate CF-Connecting-IP values fail closed to the peer; IPv6 values are canonicalized. serve warns while edge_secret is empty', adr: '[0003](./adr/0003-trusted-edge-header.md)' },
-  { axis: 'Config', decision: 'Every setting required; unknown keys rejected; relative users_db resolves against the config file; session_ttl_secs bounded to 1s–10y', adr: '[0004](./adr/0004-strict-config.md)' },
+  { axis: 'Config', decision: 'Every setting required; unknown keys rejected; relative users_db and unix monitor_addr paths resolve against the config file; session_ttl_secs bounded to 1s–10y', adr: '[0004](./adr/0004-strict-config.md)' },
   { axis: 'Monitor', decision: 'One JSON-lines client at a time; TCP requires a pass phrase (argon2id hash in monitor-passphrase next to the config), unix socket (0600 — the default, unix:monitor.sock next to the config) enforces it if present; web-safe-block monitor streams it; queue bounded by count and ~4 MiB, oldest overwritten', adr: '[0005](./adr/0005-one-monitor.md)' },
   { axis: 'Upstream', decision: 'http:// (no path) or unix:/absolute/path socket — the protected app stays on the same machine', adr: '—' },
   { axis: 'Reserved paths', decision: 'any path segment that percent-decodes to __wsb (any case, any position) is never forwarded — decoding repeats on the whole path (up to 4 rounds, encoded %2f/%5c separators count; deeper nesting fails closed as reserved); cross-site POSTs to /__wsb/ endpoints are rejected', adr: '—' },
@@ -89,7 +90,7 @@ export const NODES = [
     steps: [
       ['Ask', 'GET any path — gets the login form back until logged in.'],
       ['Submit', 'POST the user name and phrase to /__wsb/login.'],
-      ['Carry', 'Browser sends wsb_session automatically on later requests.'],
+      ['Carry', 'Browser sends the session cookie automatically on later requests.'],
     ],
     cond: [] },
   { id: 'CF', code: 'T', name: 'TLS terminator', short: 'TUNNEL', group: 'edge', gx: 3.5, gy: 4.5, w: 2, d: 2, h: 40, kind: 'box',
@@ -120,7 +121,7 @@ export const NODES = [
       { q: 'Should GET /__wsb/logout end the session?', r: 'No — GET shows a confirm form; only POST destroys the session, and cross-site POSTs are rejected (review-1 finding 5, fixed).' },
       { q: 'Cross-site POST checks fall back to Origin only when Sec-Fetch-Site is absent; a client sending neither is allowed through. Keep that posture?', r: 'No, option B: fail closed — a POST to /__wsb/login or /__wsb/logout with neither Sec-Fetch-Site nor Origin gets 403 forbidden; every supported browser sends Origin on POST, and scripted clients must add one of the headers (2026-11-21).' },
       { q: 'A client that disconnects mid-login drops the hash_slot guard while its Argon2 run continues — rapid resets can stack many 12 MiB hashes in parallel and OOM the box. Move an owned guard inside the blocking task?', r: 'Fixed — owned hash_slot (and session_writes) guards now move inside the blocking closures, so a cancelled request cannot release them early; at most 32 logins may queue for the slot, extras get 503 login_busy (review-4 finding 1, fixed).' },
-      { q: 'A non-UTF-8 byte in any sibling cookie makes parse_cookies skip the whole Cookie header — a valid wsb_session is ignored (lockout loop) and logout then revokes nothing server-side. Parse cookies on raw bytes like strip_session_cookie does?', r: 'Fixed — session_tokens parses Cookie headers on raw bytes, matching wsb_session by name and keeping only UTF-8 values (review-4 finding 3, fixed).' },
+      { q: 'A non-UTF-8 byte in any sibling cookie makes parse_cookies skip the whole Cookie header — a valid wsb_session is ignored (lockout loop) and logout then revokes nothing server-side. Parse cookies on raw bytes like strip_session_cookie does?', r: 'Fixed — session_tokens parses Cookie headers on raw bytes, matching the configured session-cookie name and keeping only UTF-8 values (review-4 finding 3, fixed).' },
     ] },
   { id: 'S', code: 'S', name: 'Session table', short: 'SESSIONS', group: 'gate', gx: 6, gy: 7, w: 2, d: 2, h: 22, kind: 'store',
     one: 'The gate\'s memory: hashed token → user + expiry, cached in RAM and persisted in users.db.',
@@ -176,7 +177,7 @@ export const NODES = [
       ['Scrub', 'Session cookie out; hop-by-hop out; client forwarding headers out.'],
       ['Stamp', 'Write X-Forwarded-For/-Proto/-Host from verified values.'],
       ['Send', '10s connect timeout, 60s to response headers; else 502/504; cap 256 concurrent, else 503.'],
-      ['Return', 'Strip hop-by-hop on the way back; drop any wsb_session Set-Cookie.'],
+      ['Return', 'Strip hop-by-hop on the way back; drop any session-cookie Set-Cookie under either name.'],
     ],
     cond: [
       { q: 'Trust client-sent X-Forwarded-* / X-Real-IP headers?', r: 'No — inbound forwarding headers are discarded and rebuilt from verified proxy metadata (review-1 finding 1, fixed).' },
@@ -197,19 +198,19 @@ export const NODES = [
   // ---- Operating it ----
   { id: 'OP', code: 'O', name: 'Operator', short: 'OPERATOR', group: 'ops', gx: -1, gy: 1, w: 2, d: 2, h: 30, kind: 'screen',
     one: 'The person with shell access who owns the box.',
-    what: 'You, on the machine itself: writing the config, adding users by piping lines, starting the server, and optionally tailing the monitor with netcat.',
-    how: 'Everything is one binary: <code>web-safe-block write-config | add-user | remove-user | list-users | set-monitor-passphrase | monitor | serve</code>, plus <code>-c path</code> for a non-default <code>config.toml</code>. Watching is <code>web-safe-block monitor</code>, which answers auth_required itself (nc still works on TCP).',
+    what: 'You, on the machine itself: writing the config, adding users by piping lines, starting the server, and tailing the monitor with the built-in monitor command.',
+    how: 'Everything is one binary: <code>web-safe-block write-config | add-user | remove-user | list-users | set-monitor-passphrase | monitor | serve</code>, plus <code>-c path</code> for a non-default <code>config.toml</code>. Watching is <code>web-safe-block monitor</code>, which answers auth_required when challenged (nc still works on TCP).',
     steps: [
       ['Configure', 'write-config emits a commented config.toml; refuses to overwrite.'],
       ['Populate', 'add-user reads "name pass phrase…" lines from stdin.'],
       ['Maintain', 'list-users shows names + admin flags; remove-user NAME deletes the user and their sessions.'],
-      ['Run', 'serve binds the public port and the monitor port.'],
+      ['Run', 'serve binds the public port and the monitor endpoint.'],
       ['Watch', 'web-safe-block monitor answers auth_required (TTY echo-off or piped stdin) and streams the events to stdout.'],
     ],
     cond: [] },
   { id: 'C', code: 'C', name: 'CLI & config', short: 'CLI+CONFIG', group: 'ops', gx: 2, gy: 0.5, w: 2.5, d: 2, h: 30, kind: 'cards',
-    one: 'Six commands and one strict config file.',
-    what: 'The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; set-monitor-passphrase stores the monitor pass phrase; serve runs everything. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.',
+    one: 'Seven commands and one strict config file.',
+    what: 'The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; set-monitor-passphrase stores the monitor pass phrase; monitor tails the event stream; serve runs everything. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.',
     how: '<code>src/main.rs</code> + <code>src/settings.rs</code>. Thirteen settings, <mark>all required, unknown keys denied</mark>: users_db, listen_addr (a literal IP:port), edge_secret ("" = loopback trust; set = ≥32 printable chars, one matching X-WSB-Edge-Auth per request else 403, and CF-Connecting-IP trusted regardless of peer), upstream, front_page_message, session_ttl_secs (1s–10y), cookie_secure, monitor_addr (unix socket created 0600 — default unix:monitor.sock resolved next to the config — or loopback TCP), monitor_queue_len (≥1), max_header_size (1024–max_buf_size), max_buf_size (≥8192), max_connections (≥1), upstream_max_buf_size (≥8192 — a response header block that doesn\'t fit is cut off with 502). Relative users_db resolves against the config file\'s directory, as does the fixed-name <code>monitor-passphrase</code> file (an argon2id:salt:hash line — strictly a 32-lowercase-hex salt plus a 64-lowercase-hex hash, written atomically 0600 — <mark>a TCP monitor_addr refuses to start without it</mark>; a unix socket enforces it only when present). config.toml itself is written <mark>mode 0600</mark> — it can hold the edge secret — and any file these commands open that is group/other-accessible earns a stderr warning, never a chmod.',
     steps: [
       ['write-config', 'Emit defaults with comments; refuse to overwrite an existing file.'],
@@ -217,8 +218,8 @@ export const NODES = [
       ['remove-user NAME', 'Deletes the row and its sessions in one transaction; errors if the name is not found.'],
       ['list-users', 'Print user_name + is_admin, sorted by name.'],
       ['set-monitor-passphrase', 'Read one phrase line from stdin; write its argon2id hash to monitor-passphrase (0600, atomic rename).'],
-      ['monitor', 'Connect to monitor_addr (unix or TCP); answer auth_required (TTY echo-off or piped stdin); stream events to stdout.'],
-      ['serve', 'Load config + users.db (must exist, be current schema, and be non-empty) + monitor pass phrase file; bind the public port and the monitor.'], 
+      ['monitor', 'Connect to monitor_addr (unix or TCP); answer auth_required when challenged (TTY echo-off or piped stdin); stream events to stdout.'],
+      ['serve', 'Load config + users.db (must exist, be current schema, and be non-empty) + any monitor pass phrase file; bind the public port and the monitor.'], 
     ],
     cond: [
       { q: 'Single config file, no environment overrides or flags — fine for a small self-hosted tool, or will it annoy deployment?', r: 'Fine — one strict config file, no env overrides or flags, stays the design (ADR 0004, 2026-11-23).' },
@@ -235,12 +236,12 @@ export const NODES = [
     cond: [
       { q: 'Events overwritten while no monitor is connected vanish silently — should that count be surfaced to the next monitor?', r: 'Yes — every eviction with no monitor attached is counted as dropped_unseen in in-memory per-UTC-day security counters (logins won/lost, unauthenticated non-root probes, rate-limited, globally throttled, login_busy, forbidden, reserved, other, login/logout errors, monitor auth failures); a new monitor first receives the last 7 days as daily_counts lines, and a connected monitor gets each day\'s final line at 00:00 UTC (2026-11-23).' },
     ] },
-  { id: 'MO', code: 'M', name: 'Monitor port', short: 'MONITOR', group: 'ops', gx: 13, gy: 10, w: 2, d: 2, h: 26, kind: 'screen',
-    one: 'One authenticated local client at a time gets the live JSON-lines feed.',
-    what: 'A peephole for the operator: connect with <code>web-safe-block monitor</code>, answer auth_required with the monitor pass phrase, and watch one JSON line per request scroll by. Only one watcher at a time; a second authenticated connection is told it is busy and hung up.',
+  { id: 'MO', code: 'M', name: 'Monitor endpoint', short: 'MONITOR', group: 'ops', gx: 13, gy: 10, w: 2, d: 2, h: 26, kind: 'screen',
+    one: 'One local client at a time gets the live JSON-lines feed.',
+    what: 'A peephole for the operator: connect with <code>web-safe-block monitor</code>, answer auth_required when the server asks for a monitor pass phrase, and watch one JSON line per request scroll by. Only one watcher at a time; a second connection that completes any required auth is told it is busy and hung up.',
     how: 'Plain listener on <code>monitor_addr</code> (<mark>canonical loopback enforced in config</mark> (v4-mapped v6 folds), or <code>unix:path.sock</code> (a relative path resolves next to the config; a path beyond sun_path, ~104–108 B minus 4 for the lock-dir temp name, is refused) — bound inside a lock dir <code>.&lt;name&gt;</code> next to it (flock-held for the instance\'s life, so a second <code>serve</code> is refused before it can touch a live socket; a pre-existing one must be mode 0700 and owned by the gate\'s uid or the bind is refused; entries that vanish mid-bind under a racing cleanup retry rather than fail), chmod 0600, hard-linked into place no-clobber; a stale socket is replaced after a <mark>2s liveness probe</mark> (a connect that must answer — a full backlog fails closed), a live one is refused, a group/other-writable parent directory earns a warning, and a clean shutdown unlinks socket and lock dir) on its own OS thread; each client is served on a further thread, writes timing out at 30s and client input discarded. When a pass phrase is configured (<mark>required for TCP</mark>, optional on a unix socket), the client first gets <code>{"kind":"auth_required"}</code> and must send the phrase on one line (≤1024 B <mark>excluding the LF/CRLF terminator</mark>, 15 s deadline) — only then does the slot check happen, so <mark>an unauthenticated connection never holds the stream</mark>; failures get a 1 s delay, <code>{"error":"authentication failed"}</code>, and the <code>monitor_auth_failed</code> daily counter, and at most 4 connections may sit in the auth step (<code>{"error":"too many pending monitor connections"}</code> beyond that). A <mark>failure budget of 20 per 15 minutes</mark> across all connections refuses further attempts — even a correct phrase — until it drains (any local process can lock out a real monitor this way, which is one more reason to prefer the unix socket). The Argon2 check shares the login <code>hash_slot</code> via <code>MonitorAuth</code> in <code>src/monitor_auth.rs</code>. Second clients get <code>{"error":"another monitor is already connected"}</code> — <mark>never the counters</mark>. On connect the client first receives one <code>daily_counts</code> line per retained UTC day (up to 7, oldest first); while it stays connected, each day that ends at 00:00 UTC is pushed with <code>"final":true</code>. Once a client half-closes, a <code>heartbeat</code> line every 10s probes for gone-aways — a reset frees the slot.',
     steps: [
-      ['Accept', 'TCP or unix socket (created 0600 in its flock-held .<name> lock dir, hard-linked in); ≤4 pending-auth connections.'],
+      ['Accept', 'TCP or unix socket (created 0600 in its flock-held .<name> lock dir, hard-linked in); ≤4 pending-auth connections when auth is configured.'],
       ['Auth', 'Send auth_required; read one phrase line (≤1024 B, 15 s); verify under the shared Argon2 slot; wrong/late → 1 s delay + authentication failed + monitor_auth_failed.'],
       ['Slot', 'After a good phrase: try_connect or send the busy error and close.'],
       ['Report', 'Write the retained days\' daily_counts lines first.'],
@@ -274,18 +275,18 @@ export const FLOWS = [
     ['G', 'U', 'SELECT by user_name + Argon2id verify', { user_name: 'chris' }, 'yx'],
     ['U', 'G', 'user row', { user_name: 'chris', is_admin: false }, 'xy'],
     ['G', 'S', 'insert session (users.db first, then map)', { token: '9f3a…(32B hex)', stored: 'sha256(9f3a…)', user: 'chris', created: '<unix µs>', ttl_secs: 15552000 }, 'xy'],
-    ['G', 'CF', '303 + Set-Cookie', { set_cookie: 'wsb_session=9f3a…; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000; Secure' }, 'yx'],
+    ['G', 'CF', '303 + Set-Cookie', { set_cookie: '__Host-wsb_session=9f3a…; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000; Secure' }, 'yx'],
     ['CF', 'BR', 'redirect', { status: 303, location: '/' }, 'yx'],
   ] },
   { id: 'proxy', name: 'A proxied request', hops: [
-    ['BR', 'CF', 'GET /app + cookie', { cookie: 'wsb_session=9f3a…' }, 'xy'],
+    ['BR', 'CF', 'GET /app + cookie', { cookie: '__Host-wsb_session=9f3a…' }, 'xy'],
     ['CF', 'G', 'http + client IP', { headers: { 'cf-connecting-ip': '203.0.113.9' } }, 'xy'],
     ['G', 'S', 'token valid?', { token: '9f3a…' }, 'xy'],
     ['S', 'G', 'user', { user: 'chris', ok: true }, 'yx'],
-    ['G', 'F', 'forward', { note: 'wsb_session + hop-by-hop stripped' }, 'xy'],
+    ['G', 'F', 'forward', { note: 'session cookies + hop-by-hop stripped' }, 'xy'],
     ['F', 'UP', 'GET /app', { headers: { 'x-forwarded-for': '203.0.113.9', 'x-forwarded-proto': 'https' } }, 'xy'],
     ['UP', 'F', 'response', { status: 200 }, 'yx'],
-    ['F', 'G', 'response', { status: 200, note: 'Cache-Control → private; wsb_session Set-Cookie dropped' }, 'yx'],
+    ['F', 'G', 'response', { status: 200, note: 'Cache-Control → private; session-cookie Set-Cookie dropped' }, 'yx'],
     ['G', 'BR', 'response via tunnel', { kind: 'proxied', status: 200 }, 'yx'],
   ] },
   { id: 'fail', name: 'A failed login', hops: [
@@ -300,10 +301,10 @@ export const FLOWS = [
     ['BR', 'G', 'POST /__wsb/logout', { headers: { 'sec-fetch-site': 'same-origin' } }, 'xy'],
     ['G', 'S', 'remove minted-shaped tokens — only if one is in the sessions map (no cookie or no live session → skip db)', { token: '9f3a…' }, 'xy'],
     ['S', 'G', 'gone (users.db, then map)', { user: 'chris' }, 'yx'],
-    ['G', 'BR', '303 + cookie cleared', { set_cookie: 'wsb_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure' }, 'yx'],
+    ['G', 'BR', '303 + cookie cleared', { set_cookie: '__Host-wsb_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure' }, 'yx'],
   ] },
   { id: 'tail', name: 'Tailing the monitor', hops: [
-    ['OP', 'MO', 'nc + pass phrase', { auth: 'auth_required → slot' }, 'xy'],
+    ['OP', 'MO', 'web-safe-block monitor', { auth: 'auth_required → slot' }, 'xy'],
     ['BR', 'G', 'any request', { method: 'POST', path: '/__wsb/login' }, 'xy'],
     ['G', 'EQ', 'push event', { kind: 'login_succeeded', status: 303, ip: '203.0.113.9', user: 'chris' }, 'xy'],
     ['EQ', 'MO', 'JSON line', { seq: 4, time: '2026-11-17T18:40:01Z' }, 'xy'],
@@ -329,7 +330,7 @@ export const CH = [
       ['BR', 'G', 'POST name + phrase (via tunnel)', { form: { user: 'chris', phrase: 'correct horse … 42!' } }],
       ['G', 'U', 'SELECT by user_name + Argon2id verify', { user_name: 'chris' }],
       ['U', 'G', 'user row', { user_name: 'chris', is_admin: false }],
-      ['G', 'BR', '303 + Set-Cookie', { set_cookie: 'wsb_session=…' }],
+      ['G', 'BR', '303 + Set-Cookie', { set_cookie: '__Host-wsb_session=…' }],
     ] },
   { id: 'session', title: 'The session table', reveal: ['S'],
     lede: `A correct phrase mints a token; the cookie is your ticket from then on.`,
@@ -337,16 +338,16 @@ export const CH = [
     flow: [
       ['BR', 'G', 'POST name + phrase', { form: { user: 'chris', phrase: '…' } }],
       ['G', 'S', 'insert hash', { cookie_string: 'sha256(9f3a…)', user: 'chris', created: '<unix µs>', ttl_secs: 15552000 }],
-      ['G', 'BR', '303 + Set-Cookie', { set_cookie: 'wsb_session=9f3a…' }],
-      ['BR', 'G', 'next request + cookie', { cookie: 'wsb_session=9f3a…' }],
+      ['G', 'BR', '303 + Set-Cookie', { set_cookie: '__Host-wsb_session=9f3a…' }],
+      ['BR', 'G', 'next request + cookie', { cookie: '__Host-wsb_session=9f3a…' }],
       ['G', 'S', 'lookup', { token: '9f3a…' }],
       ['S', 'G', 'user + expiry', { user: 'chris', ok: true }],
     ] },
   { id: 'through', title: 'Through to the app', reveal: ['F', 'UP'],
     lede: `Once you're known, the gate rewrites and forwards — the app never sees the login dance.`,
-    story: `<p>The forwarder <mark>rebuilds the request</mark>: the session cookie and hop-by-hop headers come out, client-sent forwarding headers are discarded, honest ones are stamped. The answer's Cache-Control is <mark>rewritten to private</mark> so a shared cache can't serve it to someone else. The app sits on loopback and trusts what arrives.</p>`,
+    story: `<p>The forwarder <mark>rebuilds the request</mark>: the session cookie and hop-by-hop headers come out, client-sent forwarding headers are discarded, honest ones are stamped. The answer's Cache-Control is <mark>rewritten to private</mark> so a shared cache can't serve it to someone else. The app sits on loopback or a unix socket and trusts what arrives.</p>`,
     flow: [
-      ['BR', 'G', 'GET /app + cookie', { cookie: 'wsb_session=9f3a…' }],
+      ['BR', 'G', 'GET /app + cookie', { cookie: '__Host-wsb_session=9f3a…' }],
       ['G', 'S', 'check', { token: '9f3a…' }],
       ['S', 'G', 'ok: chris', { user: 'chris' }],
       ['G', 'F', 'forward', { note: 'scrubbed + stamped' }],
@@ -367,7 +368,7 @@ export const CH = [
       ['G', 'BR', '401 after 1s', { kind: 'login_failed' }],
     ] },
   { id: 'watch', title: 'Watching the door', reveal: ['EQ', 'MO'],
-    lede: `Every request leaves a one-line trace on a loopback port.`,
+    lede: `Every request leaves a one-line trace on the local monitor endpoint.`,
     story: `<p>Handlers <mark>push events without blocking</mark> into a queue bounded by count and ~4 MiB; a separate thread serves them as JSON lines to one connected monitor, marking them consumed only after the bytes are written.</p>`,
     flow: [
       ['BR', 'G', 'any request', { method: 'POST', path: '/__wsb/login' }],
@@ -389,7 +390,7 @@ export const CH = [
     lede: `Designed for, not built.`,
     story: `<p>One sketch sits on the map as a <mark>dashed ghost</mark>: a WebSocket relay — today the gate answers upgrade attempts 501. (Saved sessions were built: see the session table and ADR 0006.)</p>`,
     flow: [
-      ['BR', 'G', 'GET /ws + Upgrade', { headers: { upgrade: 'websocket', cookie: 'wsb_session=9f3a…' } }],
+      ['BR', 'G', 'GET /ws + Upgrade', { headers: { upgrade: 'websocket', cookie: '__Host-wsb_session=9f3a…' } }],
       ['G', 'S', 'session check', { token: '9f3a…' }],
       ['S', 'G', 'ok: chris', { user: 'chris' }],
       ['G', 'BR', '501 Not Implemented', { status: 501, kind: 'upgrade' }],
@@ -404,10 +405,12 @@ export const CH = [
 export const HOW_HTML = `<div class="eyebrow">web-safe-block · v0.1</div><h1 class="t">How it's built</h1><div class="sub">a small Rust gate in front of a softer app</div>
 <h3 class="sec">Filesystem</h3><pre>web-safe-block/
   src/
-    main.rs       write-config · add-user · remove-user · list-users · serve
+    main.rs       write-config · add-user · remove-user · list-users · set-monitor-passphrase · monitor · serve
     lib.rs        crate root: module wiring + re-exports
     app.rs        router, event middleware, purger
     auth.rs       login/logout handlers
+    server.rs     accept loop, connection caps and stalls
+    upstream.rs   upstream parser + unix connector
     proxy.rs      session check, 501 on upgrade, forwarder
     sessions.rs   session table ops + token minting
     rate_limit.rs per-IP failure ledger ops
@@ -426,6 +429,6 @@ export const HOW_HTML = `<div class="eyebrow">web-safe-block · v0.1</div><h1 cl
                 └ hash_slot: one Argon2 (~12 MiB) at a time, on the blocking pool
   OS thread     ─ monitor listener + per-client threads
   hyper client  ─ upstream, 10s connect / 60s headers / 60s body-idle · ≤256 live</pre>
-<h3 class="sec">Ports</h3><pre>listen_addr   127.0.0.1:8080  public (via tunnel)
+<h3 class="sec">Endpoints</h3><pre>listen_addr   127.0.0.1:8080  public (via tunnel)
 monitor_addr  unix:monitor.sock  unix socket next to the config (0600), or loopback TCP (pass phrase required)
 upstream      127.0.0.1:3000  the protected app</pre>`;
