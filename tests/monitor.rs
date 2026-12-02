@@ -260,12 +260,15 @@ fn cli_tcp_monitor_passphrase() {
     );
     assert!(stderr.contains("set-monitor-passphrase"), "{stderr}");
 
-    // A weak phrase is refused and writes nothing.
-    let out = run_set_monitor_passphrase(&dir, "short\n");
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("too weak"), "{stderr}");
-    assert!(!dir.join("monitor-passphrase").exists());
+    // Weak phrases are refused and write nothing, including a phrase that
+    // met the old 20-non-whitespace-character monitor minimum.
+    for weak in ["short\n", "monitor test phrase 99!\n"] {
+        let out = run_set_monitor_passphrase(&dir, weak);
+        assert!(!out.status.success(), "{weak}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("too weak"), "{stderr}");
+        assert!(!dir.join("monitor-passphrase").exists());
+    }
 
     let out = run_set_monitor_passphrase(&dir, &format!("{MONITOR_PHRASE}\n"));
     assert!(out.status.success(), "{out:?}");

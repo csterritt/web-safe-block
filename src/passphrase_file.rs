@@ -13,14 +13,6 @@ use crate::users;
 
 pub(crate) const PREFIX: &str = "argon2id";
 
-/// Whether the phrase is normalized like a user pass phrase or hashed as
-/// exact bytes like a machine-generated shared secret.
-#[derive(Clone, Copy)]
-pub(crate) enum Hashing {
-    Normalized,
-    Exact,
-}
-
 /// Parse `argon2id:<salt-hex>:<hash-hex>` (one line) into (salt, hash).
 pub(crate) fn parse(text: &str) -> Result<(String, String), String> {
     let line = text.trim_end_matches(['\r', '\n']);
@@ -50,17 +42,8 @@ pub(crate) fn parse(text: &str) -> Result<(String, String), String> {
 /// Hash `phrase` and atomically write the `argon2id:salt:hash` file:
 /// a 0600 temp file in the same directory, then a rename onto `path`.
 /// `label` is the pass phrase's name in errors ("monitor", "edge").
-pub(crate) fn write(
-    path: &Path,
-    phrase: &str,
-    min_chars: usize,
-    label: &str,
-    hashing: Hashing,
-) -> Result<(), String> {
-    let problem = match hashing {
-        Hashing::Normalized => users::phrase_strength_problem(phrase, min_chars),
-        Hashing::Exact => users::exact_phrase_strength_problem(phrase, min_chars),
-    };
+pub(crate) fn write(path: &Path, phrase: &str, label: &str) -> Result<(), String> {
+    let problem = users::phrase_strength_problem(phrase, users::MIN_MONITOR_EDGE_PHRASE_CHARS);
     if let Some(p) = problem {
         return Err(format!("{label} pass phrase {p}"));
     }
@@ -75,11 +58,7 @@ pub(crate) fn write(
         ));
     }
     let salt = users::new_salt();
-    let hash = match hashing {
-        Hashing::Normalized => users::hash_phrase(&salt, phrase),
-        Hashing::Exact => users::hash_exact_phrase(&salt, phrase),
-    }
-    .map_err(|e| e.to_string())?;
+    let hash = users::hash_phrase(&salt, phrase).map_err(|e| e.to_string())?;
     let line = format!("{PREFIX}:{salt}:{hash}\n");
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path

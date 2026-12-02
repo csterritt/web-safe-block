@@ -90,6 +90,10 @@ pub fn normalize_phrase(s: &str) -> zeroize::Zeroizing<String> {
 
 pub const MIN_PHRASE_CHARS: usize = 20;
 
+/// Minimum length for the monitor and edge pass phrases after whitespace
+/// is stripped; both are normalized like user pass phrases.
+pub const MIN_MONITOR_EDGE_PHRASE_CHARS: usize = 32;
+
 fn strength_problem(chars: &[char], min_chars: usize, length: &str) -> Option<String> {
     let mut problems = Vec::new();
     if chars.len() < min_chars {
@@ -117,13 +121,6 @@ fn strength_problem(chars: &[char], min_chars: usize, length: &str) -> Option<St
 pub(crate) fn phrase_strength_problem(phrase: &str, min_chars: usize) -> Option<String> {
     let chars: Vec<char> = phrase.chars().filter(|c| !c.is_whitespace()).collect();
     strength_problem(&chars, min_chars, "non-whitespace characters")
-}
-
-/// Problems with an exact machine pass phrase under a minimum-length policy.
-/// Every character counts because every byte is significant in the header.
-pub(crate) fn exact_phrase_strength_problem(phrase: &str, min_chars: usize) -> Option<String> {
-    let chars: Vec<char> = phrase.chars().collect();
-    strength_problem(&chars, min_chars, "characters")
 }
 
 /// Problems with a pass phrase under the policy, or None if it is acceptable.
@@ -170,28 +167,20 @@ pub fn hash_phrase(salt: &str, phrase: &str) -> Result<String, argon2::Error> {
     hash_bytes(salt, normalized.as_bytes())
 }
 
-/// Argon2id of the exact phrase bytes, without user-pass-phrase
-/// normalization; for machine-generated shared secrets such as the edge
-/// header, where byte-for-byte equality is the contract.
-pub(crate) fn hash_exact_phrase(salt: &str, phrase: &str) -> Result<String, argon2::Error> {
-    hash_bytes(salt, phrase.as_bytes())
-}
-
 /// Constant-time check that `phrase` hashes under `salt` to `expected_hex`;
-/// shared by user logins and the monitor pass phrase.
+/// shared by user logins and the monitor and edge pass phrases.
 pub fn verify_phrase(salt: &str, phrase: &str, expected_hex: &str) -> Result<bool, argon2::Error> {
     let computed = hash_phrase(salt, phrase)?;
     Ok(hex_eq(&computed, expected_hex))
 }
 
-/// Constant-time check of exact phrase bytes under `salt`; for the edge
-/// pass phrase.
-pub(crate) fn verify_exact_phrase(
+/// Constant-time check for a phrase already normalized by the caller.
+pub(crate) fn verify_normalized_phrase(
     salt: &str,
     phrase: &str,
     expected_hex: &str,
 ) -> Result<bool, argon2::Error> {
-    let computed = hash_exact_phrase(salt, phrase)?;
+    let computed = hash_bytes(salt, phrase.as_bytes())?;
     Ok(hex_eq(&computed, expected_hex))
 }
 

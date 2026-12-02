@@ -505,7 +505,7 @@ pub(crate) fn run_add_user(dir: &std::path::Path, input: &str) -> std::process::
 }
 
 /// The phrase used for the monitor in CLI tests (meets the strength rules).
-pub(crate) const MONITOR_PHRASE: &str = "monitor test phrase 99!";
+pub(crate) const MONITOR_PHRASE: &str = "monitor test phrase 99! 012345678901";
 /// The phrase used for edge authentication in CLI tests (32+ characters,
 /// with ASCII digits and punctuation).
 pub(crate) const EDGE_PHRASE: &str = "edge-test-secret-000000000000000000001!";

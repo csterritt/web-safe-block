@@ -134,13 +134,7 @@ impl std::fmt::Debug for MonitorAuth {
 /// Hash `phrase` and atomically write the monitor's
 /// `argon2id:salt:hash` file (0600) with a rename onto `path`.
 pub fn write_passphrase_file(path: &Path, phrase: &str) -> Result<(), String> {
-    crate::passphrase_file::write(
-        path,
-        phrase,
-        users::MIN_PHRASE_CHARS,
-        "monitor",
-        crate::passphrase_file::Hashing::Normalized,
-    )
+    crate::passphrase_file::write(path, phrase, "monitor")
 }
 
 #[cfg(test)]
@@ -160,6 +154,10 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         path
     }
+
+    // Exactly 32 non-whitespace characters, with digits and punctuation.
+    const PHRASE: &str = "correct horse battery 42! 0123456789";
+    const OTHER: &str = "another fine phrase 77! 012345678901";
 
     #[test]
     fn load_missing_is_none() {
@@ -218,10 +216,10 @@ mod tests {
 
     #[test]
     fn verify_roundtrip() {
-        let auth = MonitorAuth::from_phrase("correct horse battery 42!", slot()).unwrap();
-        assert!(auth.verify("correct horse battery 42!"));
-        assert!(auth.verify("  Correct  Horse BATTERY 42! "));
-        assert!(!auth.verify("wrong horse battery 42!"));
+        let auth = MonitorAuth::from_phrase(PHRASE, slot()).unwrap();
+        assert!(auth.verify(PHRASE));
+        assert!(auth.verify("  Correct  Horse BATTERY 42! 0123456789 "));
+        assert!(!auth.verify("wrong horse battery 42! 0123456789"));
     }
 
     #[test]
@@ -229,11 +227,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir();
         let path = dir.join(MONITOR_PASSPHRASE_FILE);
-        write_passphrase_file(&path, "correct horse battery 42!").unwrap();
+        write_passphrase_file(&path, PHRASE).unwrap();
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let text = std::fs::read_to_string(&path).unwrap();
         let auth = MonitorAuth::load(&path, slot()).unwrap().unwrap();
-        assert!(auth.verify("correct horse battery 42!"));
+        assert!(auth.verify(PHRASE));
         assert!(text.starts_with("argon2id:"), "{text}");
     }
 
@@ -241,20 +239,30 @@ mod tests {
     fn write_rejects_weak_phrase() {
         let dir = temp_dir();
         let path = dir.join(MONITOR_PASSPHRASE_FILE);
-        let err = write_passphrase_file(&path, "short").unwrap_err();
-        assert!(err.contains("too weak"), "{err}");
-        assert!(!path.exists());
+        for phrase in [
+            "short",
+            // 32+ non-whitespace characters but no digit.
+            "mon-secret-without-any-digit!!!!",
+            // 32+ non-whitespace characters but no punctuation.
+            "monitor0000000000000000000000000",
+            // 31 non-whitespace characters even with both classes.
+            "monitor-secret-000000000000001!",
+        ] {
+            let err = write_passphrase_file(&path, phrase).unwrap_err();
+            assert!(err.contains("too weak"), "{phrase}: {err}");
+            assert!(!path.exists());
+        }
     }
 
     #[test]
     fn write_replaces_existing_file() {
         let dir = temp_dir();
         let path = dir.join(MONITOR_PASSPHRASE_FILE);
-        write_passphrase_file(&path, "correct horse battery 42!").unwrap();
-        write_passphrase_file(&path, "another fine phrase 77!").unwrap();
+        write_passphrase_file(&path, PHRASE).unwrap();
+        write_passphrase_file(&path, OTHER).unwrap();
         let auth = MonitorAuth::load(&path, slot()).unwrap().unwrap();
-        assert!(auth.verify("another fine phrase 77!"));
-        assert!(!auth.verify("correct horse battery 42!"));
+        assert!(auth.verify(OTHER));
+        assert!(!auth.verify(PHRASE));
     }
 
     #[test]
@@ -262,7 +270,7 @@ mod tests {
         let dir = temp_dir();
         let path = dir.join(MONITOR_PASSPHRASE_FILE);
         std::os::unix::fs::symlink(dir.join("gone"), &path).unwrap();
-        let err = write_passphrase_file(&path, "correct horse battery 42!").unwrap_err();
+        let err = write_passphrase_file(&path, PHRASE).unwrap_err();
         assert!(err.contains("dangling symlink"), "{err}");
         assert!(!dir.join("gone").exists());
     }
@@ -271,7 +279,7 @@ mod tests {
     fn write_leaves_no_temp_file() {
         let dir = temp_dir();
         let path = dir.join(MONITOR_PASSPHRASE_FILE);
-        write_passphrase_file(&path, "correct horse battery 42!").unwrap();
+        write_passphrase_file(&path, PHRASE).unwrap();
         let names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -279,7 +287,7 @@ mod tests {
         assert_eq!(names, [std::ffi::OsString::from(MONITOR_PASSPHRASE_FILE)]);
         // A failed write cleans its temp file too.
         let bad = dir.join("sub").join(MONITOR_PASSPHRASE_FILE);
-        write_passphrase_file(&bad, "correct horse battery 42!").unwrap_err();
+        write_passphrase_file(&bad, PHRASE).unwrap_err();
         assert!(!dir.join("sub").exists());
     }
 }

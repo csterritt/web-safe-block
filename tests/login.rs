@@ -123,9 +123,13 @@ async fn edge_passphrase_gates_and_trusts_cf_ip() {
     // Correct header: CF-Connecting-IP is trusted for the event ip and the
     // stamped X-Forwarded-For, and the edge header never reaches upstream.
     let cf = "198.51.100.9";
+    // Case and whitespace normalize away before verification.
     let resp = client
         .post(format!("{base}/__wsb/login"))
-        .header("x-wsb-edge-auth", secret)
+        .header(
+            "x-wsb-edge-auth",
+            "EDGE-TEST-SECRET-000000000000000000001 !",
+        )
         .header("cf-connecting-ip", cf)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header("sec-fetch-site", "same-origin")

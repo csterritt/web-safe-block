@@ -3,8 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! The edge pass phrase: an Argon2id hash stored next to the config file,
-//! checked lazily on the first request. The first matching header value is
-//! kept in memory so later requests need only a constant-time comparison.
+//! checked lazily on the first request. The first matching normalized header
+//! value is kept in memory so later requests need only a constant-time
+//! comparison.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,8 +24,9 @@ use crate::util::{EDGE_AUTH_HEADER, LockExt, LogThrottle};
 pub const EDGE_PASSPHRASE_FILE: &str = "edge_passphrase";
 
 /// Edge secrets are machine-generated, so they get a longer minimum than
-/// human login phrases. Because the bytes are exact, whitespace counts toward it.
-pub const MIN_EDGE_PHRASE_CHARS: usize = 32;
+/// human login phrases. Whitespace is stripped before hashing, so it does
+/// not count toward the minimum.
+pub const MIN_EDGE_PHRASE_CHARS: usize = users::MIN_MONITOR_EDGE_PHRASE_CHARS;
 
 static VERIFY_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 
@@ -107,12 +109,11 @@ impl EdgeAuth {
     /// be trusted. Exactly one header value is required; zero, duplicated,
     /// or non-UTF-8 values never match.
     pub(crate) async fn check(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> EdgeTrust {
-        let candidate = single_header(headers);
+        let candidate = single_header(headers).map(users::normalize_phrase);
         let loopback = peer.is_some_and(|p| p.ip().to_canonical().is_loopback());
-        if let Some(t) = self.fast(candidate, loopback) {
+        if let Some(t) = self.fast(candidate.as_ref().map(|s| s.as_str()), loopback) {
             return t;
         }
-        let candidate = candidate.map(|s| Zeroizing::new(s.to_string()));
         let inner = self.inner.clone();
         match tokio::task::spawn_blocking(move || inner.check_slow(candidate, loopback)).await {
             Ok(t) => t,
@@ -167,7 +168,7 @@ impl Inner {
                     return EdgeTrust::enabled(false);
                 };
                 let _slot = self.hash_slot.blocking_lock();
-                match users::verify_exact_phrase(&enabled.salt, &candidate, &enabled.hash) {
+                match users::verify_normalized_phrase(&enabled.salt, &candidate, &enabled.hash) {
                     Ok(true) => {
                         enabled.accepted = Some(candidate);
                         EdgeTrust::enabled(true)
@@ -226,17 +227,11 @@ fn load_state(path: &Path) -> State {
 }
 
 /// Hash `phrase` and atomically write the edge's `argon2id:salt:hash` file
-/// (0600) with a rename onto `path`. Unlike a user or monitor pass phrase,
-/// the edge phrase is hashed exactly: the CDN header is a machine-generated
-/// shared secret whose bytes must match, not a human phrase to normalize.
+/// (0600) with a rename onto `path`. The phrase is normalized like a user
+/// pass phrase — whitespace stripped and lower-cased — so harmless copy or
+/// formatting differences in the CDN header do not become a different secret.
 pub fn write_passphrase_file(path: &Path, phrase: &str) -> Result<(), String> {
-    crate::passphrase_file::write(
-        path,
-        phrase,
-        MIN_EDGE_PHRASE_CHARS,
-        "edge",
-        crate::passphrase_file::Hashing::Exact,
-    )
+    crate::passphrase_file::write(path, phrase, "edge")
 }
 
 #[cfg(test)]
@@ -279,11 +274,11 @@ mod tests {
         for phrase in [
             "short",
             // 32+ non-whitespace characters but no digit.
-            "edge-secret-without-any-digit!!",
+            "edge-secret-without-any-digit!!!",
             // 32+ non-whitespace characters but no punctuation.
-            "edge000000000000000000000000000000",
+            "edge0000000000000000000000000000",
             // 31 non-whitespace characters even with both classes.
-            "edge-secret-0000000000000001!",
+            "edge-secret-000000000000000001!",
         ] {
             let err = write_passphrase_file(&path, phrase).unwrap_err();
             assert!(err.contains("too weak"), "{phrase}: {err}");
@@ -292,24 +287,25 @@ mod tests {
     }
 
     #[test]
-    fn write_counts_space_characters_for_exact_secret() {
+    fn write_ignores_whitespace_for_length() {
         let dir = temp_dir();
         let path = dir.join(EDGE_PASSPHRASE_FILE);
-        // 33 characters overall but only 29 non-whitespace: enough for an
-        // exact machine secret, unlike a normalized user pass phrase.
-        write_passphrase_file(&path, "edge secret with spaces 00000001!").unwrap();
+        // 33 characters overall but only 29 non-whitespace: whitespace is
+        // removed before the secret is hashed, so it does not count.
+        let err = write_passphrase_file(&path, "edge secret with spaces 00000001!").unwrap_err();
+        assert!(err.contains("at least 32"), "{err}");
+        assert!(!path.exists());
+        write_passphrase_file(&path, "edge secret with spaces 0000000000001!").unwrap();
     }
 
     #[test]
-    fn write_rejects_exact_case_variant_after_rotation() {
-        // The exact-byte contract is deliberate: unlike user phrases, case
-        // and whitespace are significant in the edge shared secret.
+    fn write_normalizes_case_and_whitespace() {
         let dir = temp_dir();
         let path = dir.join(EDGE_PASSPHRASE_FILE);
-        write_passphrase_file(&path, PHRASE).unwrap();
+        write_passphrase_file(&path, " EDGE-TEST-SECRET- 000000000000000000001! ").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let (salt, hash) = crate::passphrase_file::parse(&text).unwrap();
-        assert!(!users::verify_exact_phrase(&salt, &PHRASE.to_uppercase(), &hash).unwrap());
+        assert!(users::verify_phrase(&salt, PHRASE, &hash).unwrap());
     }
 
     #[tokio::test]
@@ -344,6 +340,15 @@ mod tests {
         );
         assert_eq!(
             auth.check(&header(PHRASE), Some(public)).await,
+            EdgeTrust::enabled(true)
+        );
+        // Case and whitespace differences normalize to the same secret.
+        assert_eq!(
+            auth.check(
+                &header("EDGE-TEST-SECRET-000000000000000000001 !"),
+                Some(public)
+            )
+            .await,
             EdgeTrust::enabled(true)
         );
 
