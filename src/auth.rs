@@ -18,6 +18,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::app::{EventSlot, with_outcome};
+use crate::edge_auth::EdgeTrust;
 use crate::monitor::EventKind;
 use crate::rate_limit::{
     GlobalBudget, GlobalReserve, attempt_allowed, refund_attempt, reserve_attempt,
@@ -97,6 +98,7 @@ pub(crate) async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     slot: Option<Extension<EventSlot>>,
+    edge: Option<Extension<EdgeTrust>>,
     headers: HeaderMap,
     Form(mut form): Form<LoginForm>,
 ) -> Response {
@@ -107,7 +109,8 @@ pub(crate) async fn login(
     if cross_site(&headers, state.config.cookie_secure) {
         return forbidden();
     }
-    let key = rate_limit_key(&headers, Some(peer), state.config.edge_secret.as_deref());
+    let edge_trusted = edge.map(|Extension(e)| e.trusted).unwrap_or(false);
+    let key = rate_limit_key(&headers, Some(peer), edge_trusted);
     // Per-IP check first: a key at its cap gets a 429 before anything
     // else is touched (no insert, no eviction, no global spend).
     if !attempt_allowed(&mut state.failures.lock_or_recover(), &key) {
@@ -570,6 +573,7 @@ mod tests {
                 State(st),
                 ConnectInfo(peer),
                 None,
+                None,
                 HeaderMap::from_iter([(
                     header::HeaderName::from_static("sec-fetch-site"),
                     HeaderValue::from_static("same-origin"),
@@ -664,6 +668,7 @@ mod tests {
             State(st),
             ConnectInfo(peer),
             Some(Extension(slot)),
+            None,
             same_origin(),
             form("alice", "wrong phrase"),
         ));
@@ -702,6 +707,7 @@ mod tests {
             State(st),
             ConnectInfo(peer),
             Some(Extension(slot)),
+            None,
             same_origin(),
             form("alice", "wrong phrase"),
         ));
@@ -750,6 +756,7 @@ mod tests {
             State(st),
             ConnectInfo(peer),
             Some(Extension(slot)),
+            None,
             same_origin(),
             form("alice", "Correct-Horse-Battery-42"),
         ));
@@ -818,6 +825,7 @@ mod tests {
                 State(state.clone()),
                 ConnectInfo(peer),
                 None,
+                None,
                 headers,
                 form("alice", "wrong"),
             )
@@ -846,6 +854,7 @@ mod tests {
             let resp = login(
                 State(state.clone()),
                 ConnectInfo(peer),
+                None,
                 None,
                 same_origin(),
                 form("alice", "wrong"),
@@ -915,6 +924,7 @@ mod tests {
             State(st),
             ConnectInfo(peer),
             Some(Extension(slot)),
+            None,
             same_origin(),
             form("alice", "Correct-Horse-Battery-42"),
         ));

@@ -7,6 +7,8 @@ compile_error!("web-safe-block supports Unix (Linux, macOS) only");
 
 mod app;
 mod auth;
+pub mod edge_auth;
+mod passphrase_file;
 mod proxy;
 mod rate_limit;
 mod server;

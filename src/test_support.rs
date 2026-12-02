@@ -72,6 +72,7 @@ pub(crate) fn state_with_alice(fail_delay: Duration) -> (TempDir, AppState) {
     )
     .unwrap();
     drop(conn);
+    let hash_slot = Arc::new(tokio::sync::Mutex::new(()));
     let config = Config {
         users: Arc::new(UserStore::open(&path).unwrap()),
         upstream: "http://127.0.0.1:1".parse().unwrap(),
@@ -80,8 +81,11 @@ pub(crate) fn state_with_alice(fail_delay: Duration) -> (TempDir, AppState) {
         cookie_secure: false,
         fail_delay,
         limits: Limits::default(),
-        hash_slot: Arc::new(tokio::sync::Mutex::new(())),
-        edge_secret: None,
+        edge_auth: crate::edge_auth::EdgeAuth::new(
+            dir.join(crate::edge_auth::EDGE_PASSPHRASE_FILE),
+            hash_slot.clone(),
+        ),
+        hash_slot,
     };
     (dir, AppState::new(config, Arc::new(EventQueue::new(10))))
 }

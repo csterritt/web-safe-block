@@ -20,6 +20,7 @@ pub(crate) use axum::response::{AppendHeaders, IntoResponse};
 pub(crate) use axum::routing::any;
 pub(crate) use sha2::{Digest, Sha256};
 pub(crate) use tokio::net::TcpListener;
+pub(crate) use web_safe_block::edge_auth::{self, EdgeAuth};
 pub(crate) use web_safe_block::monitor::{self, EventQueue};
 pub(crate) use web_safe_block::users::{self, UserStore};
 pub(crate) use web_safe_block::{Config, Limits};
@@ -218,7 +219,7 @@ pub(crate) async fn spawn_proxy_serve(
     queue_len: usize,
     limits: Limits,
     db: &std::path::Path,
-    edge_secret: Option<String>,
+    edge_phrase: Option<&str>,
     hash_slot: Arc<tokio::sync::Mutex<()>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     keep: Option<TempDir>,
@@ -232,6 +233,13 @@ pub(crate) async fn spawn_proxy_serve(
         None,
     )
     .unwrap();
+    let edge_path = db
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(edge_auth::EDGE_PASSPHRASE_FILE);
+    if let Some(phrase) = edge_phrase {
+        edge_auth::write_passphrase_file(&edge_path, phrase).unwrap();
+    }
     let config = Config {
         users: Arc::new(UserStore::open(db).unwrap()),
         upstream: upstream.parse().unwrap(),
@@ -240,8 +248,8 @@ pub(crate) async fn spawn_proxy_serve(
         cookie_secure: false,
         fail_delay: Duration::ZERO,
         limits,
+        edge_auth: EdgeAuth::new(edge_path, hash_slot.clone()),
         hash_slot,
-        edge_secret,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -498,6 +506,9 @@ pub(crate) fn run_add_user(dir: &std::path::Path, input: &str) -> std::process::
 
 /// The phrase used for the monitor in CLI tests (meets the strength rules).
 pub(crate) const MONITOR_PHRASE: &str = "monitor test phrase 99!";
+/// The phrase used for edge authentication in CLI tests (32+ characters,
+/// with ASCII digits and punctuation).
+pub(crate) const EDGE_PHRASE: &str = "edge-test-secret-000000000000000000001!";
 
 pub(crate) fn run_set_monitor_passphrase(
     dir: &std::path::Path,
@@ -505,6 +516,22 @@ pub(crate) fn run_set_monitor_passphrase(
 ) -> std::process::Output {
     let mut child = bin()
         .arg("set-monitor-passphrase")
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        panic!("{e}");
+    }
+    child.wait_with_output().unwrap()
+}
+
+pub(crate) fn run_set_edge_passphrase(dir: &std::path::Path, input: &str) -> std::process::Output {
+    let mut child = bin()
+        .arg("set-edge-passphrase")
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())

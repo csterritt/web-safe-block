@@ -18,14 +18,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
 use crate::auth::{login, login_redirect, logout, logout_page};
+use crate::edge_auth::EdgeTrust;
 use crate::monitor::{Event, EventKind, EventQueue, Outcome, truncate_at};
 use crate::proxy::proxy_or_login;
 use crate::rate_limit::RATE_LIMIT_WINDOW;
 use crate::sessions::reload_sessions;
 use crate::state::{AppState, Config};
 use crate::util::{
-    LOGIN_PATH, LOGOUT_PATH, LockExt, LogThrottle, client_key, edge_trusted, is_reserved_path,
-    plain_response, valid_host,
+    LOGIN_PATH, LOGOUT_PATH, LockExt, LogThrottle, client_key, is_reserved_path, plain_response,
+    valid_host,
 };
 
 /// Login form size cap; enforced both by the body limit and by
@@ -58,12 +59,12 @@ pub fn build_router(config: Config, events: Arc<EventQueue>) -> Result<Router, S
         .route("/robots.txt", get(robots))
         .fallback(proxy_or_login)
         // Inside record_event so a rejected request is still reported.
-        // The edge secret is checked before the Host is validated: a
+        // The edge pass phrase is checked before the Host is validated: a
         // request without it gets a flat 403 no matter how malformed.
         .layer(middleware::from_fn(validate_host))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            require_edge_secret,
+            require_edge_passphrase,
         ))
         .layer(middleware::from_fn_with_state(state.clone(), record_event))
         .with_state(state))
@@ -83,21 +84,18 @@ async fn validate_host(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// With an edge secret configured, every request — any path, including
+/// With an edge pass phrase configured, every request — any path, including
 /// /robots.txt and /__wsb/* — must carry exactly one matching
 /// `x-wsb-edge-auth`; anything else is refused flat rather than falling
 /// back to the peer address (which would often be a privileged loopback
 /// in `X-Forwarded-For`). Reported as `forbidden` by record_event.
-async fn require_edge_secret(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if let Some(secret) = state.config.edge_secret.as_deref()
-        && !edge_trusted(
-            req.headers(),
-            req.extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0),
-            Some(secret),
-        )
-    {
+async fn require_edge_passphrase(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let edge = edge_trust(&state, &mut req).await;
+    if edge.enabled && !edge.trusted {
         return with_outcome(
             plain_response(StatusCode::FORBIDDEN, "Forbidden"),
             EventKind::Forbidden,
@@ -105,6 +103,21 @@ async fn require_edge_secret(State(state): State<AppState>, req: Request, next: 
         );
     }
     next.run(req).await
+}
+
+/// The request's cached edge-authentication outcome, computing it if the
+/// middleware order ever puts this consumer outside `record_event`.
+async fn edge_trust(state: &AppState, req: &mut Request) -> EdgeTrust {
+    if let Some(edge) = req.extensions().get::<EdgeTrust>().copied() {
+        return edge;
+    }
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let edge = state.config.edge_auth.check(req.headers(), peer).await;
+    req.extensions_mut().insert(edge);
+    edge
 }
 
 /// Buffer the login form within `request_body_timeout`, so a client that
@@ -198,7 +211,10 @@ async fn record_event(State(state): State<AppState>, mut req: Request, next: Nex
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let ip = client_key(req.headers(), peer, state.config.edge_secret.as_deref());
+    // Provisionally the peer: the edge check below may prove that
+    // CF-Connecting-IP is honest, but a client cancelled during that check
+    // must still leave a complete event behind.
+    let ip = client_key(req.headers(), peer, false);
     let (method, m1) = truncate_at(req.method().as_str(), 32);
     // The query string is never recorded (it can carry tokens and reset
     // codes); a bare '?' marks only that a query was present.
@@ -240,6 +256,11 @@ async fn record_event(State(state): State<AppState>, mut req: Request, next: Nex
     });
     req.extensions_mut()
         .insert(EventSlot(Arc::downgrade(&pending)));
+    let edge = edge_trust(&state, &mut req).await;
+    if edge.trusted {
+        let ip = client_key(req.headers(), peer, true);
+        pending.ev.lock_or_recover().ip = ip;
+    }
     let mut resp = next.run(req).await;
     // Axum's own rejections (400/405/413/415/422) carry no Cache-Control;
     // gate answers must never be stored.

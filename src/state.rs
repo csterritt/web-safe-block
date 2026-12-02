@@ -14,6 +14,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::{Client, ResponseFuture};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
+use crate::edge_auth::EdgeAuth;
 use crate::monitor::EventQueue;
 use crate::sessions::Session;
 use crate::settings::Settings;
@@ -119,17 +120,18 @@ pub struct Config {
     /// Resource bounds for in-memory state and upstream requests.
     pub limits: Limits,
     /// Serializes Argon2 hashing so at most one ~12 MiB run happens at a
-    /// time; shared by logins and the monitor pass phrase check.
+    /// time; shared by logins and the monitor/edge pass phrase checks.
     pub hash_slot: Arc<tokio::sync::Mutex<()>>,
-    /// Shared edge secret: when set, requests must carry a matching
-    /// `x-wsb-edge-auth` header (else 403) and `CF-Connecting-IP` is
-    /// believed regardless of peer address; when `None` the loopback-trust
-    /// rule applies.
-    pub edge_secret: Option<String>,
+    /// Lazily checked edge pass phrase. When its file exists, requests must
+    /// carry a matching `x-wsb-edge-auth` header (else 403) and
+    /// `CF-Connecting-IP` is believed regardless of peer address; when it
+    /// does not, the loopback-trust rule applies.
+    pub edge_auth: EdgeAuth,
 }
 
 impl Config {
     pub fn new(settings: &Settings, users: UserStore) -> Self {
+        let hash_slot = Arc::new(tokio::sync::Mutex::new(()));
         Config {
             users: Arc::new(users),
             upstream: settings.upstream.clone(),
@@ -144,8 +146,8 @@ impl Config {
                 max_connections: settings.max_connections,
                 ..Limits::default()
             },
-            hash_slot: Arc::new(tokio::sync::Mutex::new(())),
-            edge_secret: (!settings.edge_secret.is_empty()).then(|| settings.edge_secret.clone()),
+            edge_auth: EdgeAuth::new(settings.edge_passphrase_path.clone(), hash_slot.clone()),
+            hash_slot,
         }
     }
 }
@@ -251,11 +253,11 @@ mod tests {
         (dir, UserStore::open(&path).unwrap())
     }
 
-    fn settings(edge_secret: &str) -> crate::settings::Settings {
+    fn settings() -> crate::settings::Settings {
         crate::settings::Settings {
             users_db: std::path::PathBuf::from("users.db"),
             listen_addr: "127.0.0.1:8080".parse().unwrap(),
-            edge_secret: edge_secret.to_string(),
+            edge_passphrase_path: std::path::PathBuf::from("edge_passphrase"),
             upstream: "http://127.0.0.1:3000".parse().unwrap(),
             front_page_message: "m".into(),
             session_ttl_secs: 60,
@@ -271,13 +273,9 @@ mod tests {
     }
 
     #[test]
-    fn edge_secret_empty_is_none() {
-        let (_d1, s1) = store();
-        assert_eq!(Config::new(&settings(""), s1).edge_secret, None);
-        let (_d2, s2) = store();
-        assert_eq!(
-            Config::new(&settings(&"s".repeat(40)), s2).edge_secret,
-            Some("s".repeat(40))
-        );
+    fn config_shares_one_hash_slot_with_edge_auth() {
+        let (_dir, users) = store();
+        let config = Config::new(&settings(), users);
+        assert!(Arc::strong_count(&config.hash_slot) >= 2);
     }
 }

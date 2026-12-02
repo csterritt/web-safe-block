@@ -6,9 +6,9 @@ mod common;
 
 use common::*;
 
-// With `edge_secret = ""` (as everywhere in these tests), the loopback
+// With no edge pass phrase file (as in most of these tests), the loopback
 // peer is trusted and CF-Connecting-IP keys the rate limit — that is the
-// empty-secret contract; edge_secret_gates_and_trusts_cf_ip covers the
+// no-file contract; edge_passphrase_gates_and_trusts_cf_ip covers the
 // shared-secret mode.
 #[tokio::test]
 async fn rate_limit() {
@@ -58,21 +58,21 @@ async fn rate_limit() {
     assert_eq!(resp.status(), 303);
 }
 
-/// With `edge_secret` set, every request must carry exactly one matching
+/// With an edge pass phrase file present, every request must carry exactly one matching
 /// X-WSB-Edge-Auth or it is 403 (reported as `forbidden`); a matching
 /// request trusts CF-Connecting-IP regardless of the peer address, and
 /// the edge header is never forwarded upstream.
 #[tokio::test]
-async fn edge_secret_gates_and_trusts_cf_ip() {
+async fn edge_passphrase_gates_and_trusts_cf_ip() {
     let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
     let (_dir, db) = user_db();
-    let secret = "e".repeat(40);
+    let secret = "edge-test-secret-000000000000000000001!";
     let (proxy, monitor_addr, _serve) = spawn_proxy_serve(
         &upstream,
         10,
         Limits::default(),
         &db,
-        Some(secret.clone()),
+        Some(secret),
         Arc::new(tokio::sync::Mutex::new(())),
         std::future::pending(),
         None,
@@ -97,8 +97,8 @@ async fn edge_secret_gates_and_trusts_cf_ip() {
     assert_eq!(resp.status(), 403);
     let resp = client
         .get(format!("{base}/"))
-        .header("x-wsb-edge-auth", &secret)
-        .header("x-wsb-edge-auth", &secret)
+        .header("x-wsb-edge-auth", secret)
+        .header("x-wsb-edge-auth", secret)
         .send()
         .await
         .unwrap();
@@ -125,7 +125,7 @@ async fn edge_secret_gates_and_trusts_cf_ip() {
     let cf = "198.51.100.9";
     let resp = client
         .post(format!("{base}/__wsb/login"))
-        .header("x-wsb-edge-auth", &secret)
+        .header("x-wsb-edge-auth", secret)
         .header("cf-connecting-ip", cf)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header("sec-fetch-site", "same-origin")
@@ -147,7 +147,7 @@ async fn edge_secret_gates_and_trusts_cf_ip() {
 
     let resp = client
         .get(format!("{base}/dump"))
-        .header("x-wsb-edge-auth", &secret)
+        .header("x-wsb-edge-auth", secret)
         .header(header::COOKIE, format!("wsb_session={token}"))
         .header("cf-connecting-ip", cf)
         .send()
@@ -167,7 +167,7 @@ async fn edge_secret_gates_and_trusts_cf_ip() {
     for _ in 0..10 {
         let resp = client
             .post(format!("{base}/__wsb/login"))
-            .header("x-wsb-edge-auth", &secret)
+            .header("x-wsb-edge-auth", secret)
             .header("cf-connecting-ip", cf)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header("sec-fetch-site", "same-origin")
@@ -179,7 +179,7 @@ async fn edge_secret_gates_and_trusts_cf_ip() {
     }
     let resp = client
         .post(format!("{base}/__wsb/login"))
-        .header("x-wsb-edge-auth", &secret)
+        .header("x-wsb-edge-auth", secret)
         .header("cf-connecting-ip", cf)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header("sec-fetch-site", "same-origin")
@@ -190,7 +190,7 @@ async fn edge_secret_gates_and_trusts_cf_ip() {
     assert_eq!(resp.status(), 429);
     let resp = client
         .post(format!("{base}/__wsb/login"))
-        .header("x-wsb-edge-auth", &secret)
+        .header("x-wsb-edge-auth", secret)
         .header("cf-connecting-ip", "203.0.113.51")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .header("sec-fetch-site", "same-origin")

@@ -11,7 +11,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use subtle::ConstantTimeEq;
 
 pub const SESSION_COOKIE: &str = "wsb_session";
 /// Under `cookie_secure` the session cookie carries the `__Host-` prefix:
@@ -369,42 +368,20 @@ pub(crate) fn clear_cookie_header(secure: bool) -> String {
     s
 }
 
-/// Whether `CF-Connecting-IP` may be believed for this request. With an
-/// edge secret configured, exactly one `x-wsb-edge-auth` header whose
-/// value matches the secret (constant-time compare; the peer address no
-/// longer matters, so a non-loopback cloudflared works). Without a
-/// secret: the peer is a loopback address — today's rule, which any local
-/// process satisfies.
-pub(crate) fn edge_trusted(
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-    edge_secret: Option<&str>,
-) -> bool {
-    match edge_secret {
-        Some(secret) => {
-            let mut values = headers.get_all(EDGE_AUTH_HEADER).iter();
-            match (values.next(), values.next()) {
-                (Some(v), None) => v.as_bytes().ct_eq(secret.as_bytes()).into(),
-                _ => false,
-            }
-        }
-        None => peer.is_some_and(|p| p.ip().to_canonical().is_loopback()),
-    }
-}
-
-/// The client IP: `CF-Connecting-IP` when the request passes `edge_trusted`
-/// (a matching edge secret, or — without one — a loopback peer such as a
-/// local cloudflared) and it parses, else the TCP peer. More than one
+/// The client IP: `CF-Connecting-IP` when the request's edge authentication
+/// trusts it (a matching edge header, or — without a passphrase file — a
+/// loopback peer such as a local cloudflared) and it parses, else the TCP
+/// peer. More than one
 /// `CF-Connecting-IP` value is ambiguous and fails closed to the peer.
 /// The parsed IP is canonicalized so an IPv4-mapped IPv6 header folds to
 /// plain IPv4 everywhere the address is used.
 fn client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
-    edge_secret: Option<&str>,
+    edge_trusted: bool,
 ) -> Option<std::net::IpAddr> {
     let peer_ip = peer.map(|a| a.ip().to_canonical());
-    if edge_trusted(headers, peer, edge_secret) {
+    if edge_trusted {
         let mut values = headers.get_all("CF-Connecting-IP").iter();
         if let Some(v) = values.next()
             && values.next().is_none()
@@ -420,23 +397,23 @@ fn client_ip(
 pub(crate) fn client_key(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
-    edge_secret: Option<&str>,
+    edge_trusted: bool,
 ) -> String {
-    client_ip(headers, peer, edge_secret)
+    client_ip(headers, peer, edge_trusted)
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// The rate-limit key for a request: the same IP source as `client_key`
-/// (`CF-Connecting-IP` only under `edge_trusted`; canonicalized, so an
+/// (`CF-Connecting-IP` only when edge authentication trusts it; canonicalized, so an
 /// IPv4-mapped IPv6 address is a plain IPv4 key), except IPv6 addresses
 /// share one key per /64 network.
 pub(crate) fn rate_limit_key(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
-    edge_secret: Option<&str>,
+    edge_trusted: bool,
 ) -> String {
-    match client_ip(headers, peer, edge_secret).map(|i| i.to_canonical()) {
+    match client_ip(headers, peer, edge_trusted).map(|i| i.to_canonical()) {
         Some(std::net::IpAddr::V4(v4)) => v4.to_string(),
         Some(std::net::IpAddr::V6(v6)) => {
             let mut segs = v6.segments();
@@ -1085,12 +1062,12 @@ mod tests {
         let peer = "127.0.0.1:1234".parse().unwrap();
         let mut h = HeaderMap::new();
         h.insert("cf-connecting-ip", HeaderValue::from_static("not an ip"));
-        assert_eq!(client_key(&h, Some(peer), None), "127.0.0.1");
+        assert_eq!(client_key(&h, Some(peer), true), "127.0.0.1");
         h.insert(
             "cf-connecting-ip",
             HeaderValue::from_static(" 203.0.113.5 "),
         );
-        assert_eq!(client_key(&h, Some(peer), None), "203.0.113.5");
+        assert_eq!(client_key(&h, Some(peer), true), "203.0.113.5");
     }
 
     #[test]
@@ -1098,16 +1075,16 @@ mod tests {
         let h = HeaderMap::new();
         // IPv4 stays exact; IPv6 collapses to its /64 network.
         let v4: SocketAddr = "203.0.113.5:1234".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(v4), None), "203.0.113.5");
+        assert_eq!(rate_limit_key(&h, Some(v4), false), "203.0.113.5");
         let v6a: SocketAddr = "[2001:db8:1:2::aaaa]:1".parse().unwrap();
         let v6b: SocketAddr = "[2001:db8:1:2::bbbb]:2".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(v6a), None), "2001:db8:1:2::/64");
-        assert_eq!(rate_limit_key(&h, Some(v6b), None), "2001:db8:1:2::/64");
+        assert_eq!(rate_limit_key(&h, Some(v6a), false), "2001:db8:1:2::/64");
+        assert_eq!(rate_limit_key(&h, Some(v6b), false), "2001:db8:1:2::/64");
         let v6c: SocketAddr = "[2001:db8:1:3::1]:1".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(v6c), None), "2001:db8:1:3::/64");
+        assert_eq!(rate_limit_key(&h, Some(v6c), false), "2001:db8:1:3::/64");
         // IPv4-mapped IPv6 is a plain IPv4 key.
         let mapped: SocketAddr = "[::ffff:203.0.113.5]:80".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(mapped), None), "203.0.113.5");
+        assert_eq!(rate_limit_key(&h, Some(mapped), false), "203.0.113.5");
         // CF-Connecting-IP is used when present, canonicalized too —
         // but only from a loopback peer.
         let loopback: SocketAddr = "127.0.0.1:1234".parse().unwrap();
@@ -1116,16 +1093,16 @@ mod tests {
             "cf-connecting-ip",
             HeaderValue::from_static("::ffff:203.0.113.5"),
         );
-        assert_eq!(rate_limit_key(&h, Some(loopback), None), "203.0.113.5");
+        assert_eq!(rate_limit_key(&h, Some(loopback), true), "203.0.113.5");
         h.insert(
             "cf-connecting-ip",
             HeaderValue::from_static("2001:0DB8:0001:0002::99"),
         );
         assert_eq!(
-            rate_limit_key(&h, Some(loopback), None),
+            rate_limit_key(&h, Some(loopback), true),
             "2001:db8:1:2::/64"
         );
-        assert_eq!(rate_limit_key(&HeaderMap::new(), None, None), "unknown");
+        assert_eq!(rate_limit_key(&HeaderMap::new(), None, false), "unknown");
     }
 
     #[test]
@@ -1134,21 +1111,21 @@ mod tests {
         h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.7"));
         // A non-loopback peer cannot set the header: its own IP is used.
         let public: SocketAddr = "9.9.9.9:1234".parse().unwrap();
-        assert_eq!(client_key(&h, Some(public), None), "9.9.9.9");
-        assert_eq!(rate_limit_key(&h, Some(public), None), "9.9.9.9");
+        assert_eq!(client_key(&h, Some(public), false), "9.9.9.9");
+        assert_eq!(rate_limit_key(&h, Some(public), false), "9.9.9.9");
         // Loopback peers (v4, v6, v4-mapped-v6) trust the header.
         let v4loop: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-        assert_eq!(client_key(&h, Some(v4loop), None), "203.0.113.7");
+        assert_eq!(client_key(&h, Some(v4loop), true), "203.0.113.7");
         let v6loop: SocketAddr = "[::1]:1234".parse().unwrap();
-        assert_eq!(client_key(&h, Some(v6loop), None), "203.0.113.7");
+        assert_eq!(client_key(&h, Some(v6loop), true), "203.0.113.7");
         let mapped: SocketAddr = "[::ffff:127.0.0.1]:1234".parse().unwrap();
-        assert_eq!(client_key(&h, Some(mapped), None), "203.0.113.7");
+        assert_eq!(client_key(&h, Some(mapped), true), "203.0.113.7");
         // A public IPv6 peer is rate-limited by its own /64, not the header.
         let v6: SocketAddr = "[2001:db8::5]:1234".parse().unwrap();
-        assert_eq!(rate_limit_key(&h, Some(v6), None), "2001:db8::/64");
+        assert_eq!(rate_limit_key(&h, Some(v6), false), "2001:db8::/64");
         // No peer at all: no header trust, so the key is "unknown".
-        assert_eq!(client_key(&h, None, None), "unknown");
-        assert_eq!(rate_limit_key(&h, None, None), "unknown");
+        assert_eq!(client_key(&h, None, false), "unknown");
+        assert_eq!(rate_limit_key(&h, None, false), "unknown");
     }
 
     #[test]
@@ -1194,8 +1171,8 @@ mod tests {
         h.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.1"));
         h.append("cf-connecting-ip", HeaderValue::from_static("203.0.113.2"));
         // Two values are ambiguous: the peer wins rather than the first.
-        assert_eq!(client_key(&h, Some(peer), None), "127.0.0.1");
-        assert_eq!(rate_limit_key(&h, Some(peer), None), "127.0.0.1");
+        assert_eq!(client_key(&h, Some(peer), true), "127.0.0.1");
+        assert_eq!(rate_limit_key(&h, Some(peer), true), "127.0.0.1");
     }
 
     #[test]
@@ -1207,61 +1184,20 @@ mod tests {
             "cf-connecting-ip",
             HeaderValue::from_static("::ffff:203.0.113.7"),
         );
-        assert_eq!(client_key(&h, Some(peer), None), "203.0.113.7");
+        assert_eq!(client_key(&h, Some(peer), true), "203.0.113.7");
     }
 
     #[test]
-    fn edge_trusted_cases() {
-        let s = "s".repeat(40);
-        let secret = Some(s.as_str());
-        let loopback: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+    fn client_key_when_edge_trusted() {
         let public: SocketAddr = "9.9.9.9:1234".parse().unwrap();
         let mut h = HeaderMap::new();
-        // No header: false either way.
-        assert!(!edge_trusted(&h, Some(loopback), secret));
-        assert!(!edge_trusted(&h, Some(public), secret));
-        // Correct header: true — the peer address no longer matters, so a
-        // non-loopback cloudflared (Docker, another host) works.
-        h.insert(
-            EDGE_AUTH_HEADER,
-            HeaderValue::from_str(&"s".repeat(40)).unwrap(),
-        );
-        assert!(edge_trusted(&h, Some(public), secret));
-        assert!(edge_trusted(&h, None, secret));
-        // Wrong value: false.
-        h.insert(EDGE_AUTH_HEADER, HeaderValue::from_static("wrong"));
-        assert!(!edge_trusted(&h, Some(loopback), secret));
-        // Duplicated value (even two correct ones): ambiguous, false.
-        h.remove(EDGE_AUTH_HEADER);
-        let v = HeaderValue::from_str(&"s".repeat(40)).unwrap();
-        h.append(EDGE_AUTH_HEADER, v.clone());
-        h.append(EDGE_AUTH_HEADER, v);
-        assert!(!edge_trusted(&h, Some(loopback), secret));
-        // Without a secret the loopback rule applies (and the edge header
-        // is irrelevant).
-        let mut h = HeaderMap::new();
-        h.insert(EDGE_AUTH_HEADER, HeaderValue::from_static("anything"));
-        assert!(edge_trusted(&h, Some(loopback), None));
-        assert!(!edge_trusted(&h, Some(public), None));
-        assert!(!edge_trusted(&h, None, None));
-    }
-
-    #[test]
-    fn client_key_with_edge_secret() {
-        let s = "s".repeat(40);
-        let secret = Some(s.as_str());
-        let public: SocketAddr = "9.9.9.9:1234".parse().unwrap();
-        let mut h = HeaderMap::new();
-        h.insert(EDGE_AUTH_HEADER, HeaderValue::from_str(&s).unwrap());
-        // A trusted non-loopback peer's CF-Connecting-IP is believed.
+        // A trusted CF-Connecting-IP is believed regardless of peer.
         h.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.7"));
-        assert_eq!(client_key(&h, Some(public), secret), "203.0.113.7");
-        assert_eq!(rate_limit_key(&h, Some(public), secret), "203.0.113.7");
-        // No peer at all still trusts the header under a matching secret.
-        assert_eq!(client_key(&h, None, secret), "203.0.113.7");
-        // Without the edge header the peer is used.
-        h.remove(EDGE_AUTH_HEADER);
-        assert_eq!(client_key(&h, Some(public), secret), "9.9.9.9");
+        assert_eq!(client_key(&h, Some(public), true), "203.0.113.7");
+        assert_eq!(rate_limit_key(&h, Some(public), true), "203.0.113.7");
+        assert_eq!(client_key(&h, None, true), "203.0.113.7");
+        // Without edge trust the peer is used.
+        assert_eq!(client_key(&h, Some(public), false), "9.9.9.9");
     }
 
     #[test]

@@ -19,6 +19,7 @@ use http_body::{Body as _, Frame};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::app::{EventSlot, with_outcome};
+use crate::edge_auth::EdgeTrust;
 use crate::monitor::EventKind;
 use crate::sessions::valid_session;
 use crate::state::AppState;
@@ -107,8 +108,12 @@ async fn forward(state: &AppState, peer: SocketAddr, mut req: Request) -> Respon
     // Read client IP and Host before stripping: a client-controlled
     // `Connection` header must not be able to remove them first, and
     // `client_key` still needs the incoming CF-Connecting-IP.
+    let edge_trusted = req
+        .extensions()
+        .get::<EdgeTrust>()
+        .is_some_and(|e| e.trusted);
     let headers = req.headers_mut();
-    let key = client_key(headers, Some(peer), state.config.edge_secret.as_deref());
+    let key = client_key(headers, Some(peer), edge_trusted);
     let host = headers.get(header::HOST).cloned();
     strip_session_cookie(headers);
     strip_hop_by_hop(headers);

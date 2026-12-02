@@ -35,7 +35,12 @@ fn cli_usage() {
 #[test]
 fn cli_requires_config() {
     let dir = TempDir::new();
-    for cmd in ["serve", "add-user", "set-monitor-passphrase"] {
+    for cmd in [
+        "serve",
+        "add-user",
+        "set-monitor-passphrase",
+        "set-edge-passphrase",
+    ] {
         let out = bin().arg(cmd).current_dir(&dir).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{cmd}");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -61,6 +66,68 @@ fn cli_requires_config() {
     assert!(stderr.contains("upstream"), "{stderr}");
 }
 
+/// `set-edge-passphrase` validates its phrase, writes only a 0600 hash
+/// file named `edge_passphrase`, and resolves that file next to `-c` config.
+#[test]
+fn cli_set_edge_passphrase() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = config_dir();
+    let path = dir.join("edge_passphrase");
+
+    for weak in [
+        "short
+",
+        "edge-secret-without-any-digit!!
+",
+        "edge000000000000000000000000000000
+",
+    ] {
+        let out = run_set_edge_passphrase(&dir, weak);
+        assert!(!out.status.success(), "{weak}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("too weak"), "{stderr}");
+        assert!(!path.exists());
+    }
+
+    let out = run_set_edge_passphrase(&dir, &format!("{EDGE_PHRASE}\n"));
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("wrote edge pass phrase hash"), "{stderr}");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("argon2id:"), "{text}");
+    assert!(
+        !text.contains(EDGE_PHRASE),
+        "plaintext phrase stored: {text}"
+    );
+
+    // A `-c` config in a subdirectory puts edge_passphrase beside it.
+    let dir = TempDir::new();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let out = bin()
+        .args(["-c", "sub/my.toml", "write-config"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let mut child = bin()
+        .args(["set-edge-passphrase", "-c", "sub/my.toml"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{EDGE_PHRASE}\n").as_bytes())
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert!(dir.join("sub/edge_passphrase").exists());
+    assert!(!dir.join("edge_passphrase").exists());
+}
+
 #[test]
 fn cli_write_config_and_c_flag() {
     let dir = TempDir::new();
@@ -75,6 +142,7 @@ fn cli_write_config_and_c_flag() {
     assert!(write().status.success());
     let written = std::fs::read_to_string(dir.join("sub/my.toml")).unwrap();
     assert_eq!(written, web_safe_block::settings::DEFAULT_CONFIG);
+    assert!(!written.contains("edge_secret"), "{written}");
     assert!(!dir.join("config.toml").exists());
 
     // Refuses to overwrite.

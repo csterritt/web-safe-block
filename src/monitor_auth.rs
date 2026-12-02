@@ -5,8 +5,6 @@
 //! The monitor pass phrase: an Argon2id hash stored next to the config
 //! file, checked before a monitor client may see any events.
 
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,8 +26,6 @@ const MONITOR_AUTH_FAIL_DELAY: Duration = Duration::from_secs(1);
 pub const MONITOR_AUTH_MAX_FAILURES: usize = 20;
 /// The window `max_failures` is counted over.
 pub const MONITOR_AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
-
-const PREFIX: &str = "argon2id";
 
 static VERIFY_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 
@@ -66,7 +62,7 @@ impl MonitorAuth {
             Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
         };
         users::warn_if_files_exposed(&[path.to_path_buf()]);
-        let (salt, hash) = parse(&text)
+        let (salt, hash) = crate::passphrase_file::parse(&text)
             .map_err(|m| format!("invalid monitor pass phrase file {}: {m}", path.display()))?;
         Ok(Some(MonitorAuth::new(salt, hash, hash_slot)))
     }
@@ -135,78 +131,16 @@ impl std::fmt::Debug for MonitorAuth {
     }
 }
 
-/// Parse `argon2id:<salt-hex>:<hash-hex>` (one line) into (salt, hash).
-fn parse(text: &str) -> Result<(String, String), String> {
-    let line = text.trim_end_matches(['\r', '\n']);
-    if line.is_empty() {
-        return Err("file is empty".into());
-    }
-    let fields: Vec<&str> = line.split(':').collect();
-    if fields.len() != 3 {
-        return Err(format!("expected {PREFIX}:<salt-hex>:<hash-hex>"));
-    }
-    if fields[0] != PREFIX {
-        return Err(format!("expected prefix {PREFIX:?}, got {:?}", fields[0]));
-    }
-    // new_salt emits 32 lowercase hex chars, hash_phrase 64; anything else
-    // (truncated, uppercase) is a malformed file, not a weird hash.
-    let hex = |s: &str, n: usize| {
-        s.len() == n
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
-    if !hex(fields[1], 32) || !hex(fields[2], 64) {
-        return Err("expected a 32-char hex salt and a 64-char hex hash".into());
-    }
-    Ok((fields[1].to_string(), fields[2].to_string()))
-}
-
-/// Hash `phrase` and atomically write the `argon2id:salt:hash` file:
-/// a 0600 temp file in the same directory, then a rename onto `path`.
+/// Hash `phrase` and atomically write the monitor's
+/// `argon2id:salt:hash` file (0600) with a rename onto `path`.
 pub fn write_passphrase_file(path: &Path, phrase: &str) -> Result<(), String> {
-    if let Some(p) = users::phrase_problem(phrase) {
-        return Err(format!("monitor pass phrase {p}"));
-    }
-    // rename(2) replaces a symlink at the destination rather than
-    // following it, so this is not a write-through hazard — but a dangling
-    // symlink here is almost certainly a misconfiguration; refuse rather
-    // than silently replace the link.
-    if !path.exists() && std::fs::symlink_metadata(path).is_ok() {
-        return Err(format!(
-            "{} is a dangling symlink; refusing to replace it",
-            path.display()
-        ));
-    }
-    let salt = users::new_salt();
-    let hash = users::hash_phrase(&salt, phrase).map_err(|e| e.to_string())?;
-    let line = format!("{PREFIX}:{salt}:{hash}\n");
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(
-        ".monitor-passphrase.{}.{}.tmp",
-        std::process::id(),
-        users::new_salt()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(&tmp) {
-        Err(e) => Err(format!("cannot create {}: {e}", tmp.display())),
-        // The temp file exists now; clean it up on any later failure.
-        Ok(mut f) => (|| {
-            f.write_all(line.as_bytes())
-                .and_then(|()| f.sync_all())
-                .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-            drop(f);
-            std::fs::rename(&tmp, path)
-                .map_err(|e| format!("cannot replace {}: {e}", path.display()))
-        })()
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        }),
-    }
+    crate::passphrase_file::write(
+        path,
+        phrase,
+        users::MIN_PHRASE_CHARS,
+        "monitor",
+        crate::passphrase_file::Hashing::Normalized,
+    )
 }
 
 #[cfg(test)]

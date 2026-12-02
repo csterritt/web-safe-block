@@ -397,6 +397,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+        let hash_slot = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         let config = crate::state::Config {
             users: std::sync::Arc::new(crate::users::UserStore::open(&path).unwrap()),
             upstream: "http://127.0.0.1:1".parse().unwrap(),
@@ -405,8 +406,11 @@ mod tests {
             cookie_secure: secure,
             fail_delay: Duration::ZERO,
             limits,
-            hash_slot: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            edge_secret: None,
+            edge_auth: crate::edge_auth::EdgeAuth::new(
+                dir.join(crate::edge_auth::EDGE_PASSPHRASE_FILE),
+                hash_slot.clone(),
+            ),
+            hash_slot,
         };
         AppState::new(
             config,

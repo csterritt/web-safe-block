@@ -19,6 +19,7 @@ commands:
   remove-user NAME        remove NAME from the users database
   list-users              show user_name and is_admin for every user
   set-monitor-passphrase  read one pass phrase line from stdin and store its hash for the monitor
+  set-edge-passphrase     read one pass phrase line from stdin and store its hash for CDN edge authentication
   monitor                 connect to monitor_addr and stream its JSON event lines to stdout
   serve                   run the proxy and the local monitor port
 
@@ -40,6 +41,7 @@ fn main() -> ExitCode {
         ("remove-user", Some(name)) => with_settings(&config_path, |s| remove_user(s, name)),
         ("list-users", None) => with_settings(&config_path, list_users),
         ("set-monitor-passphrase", None) => with_settings(&config_path, set_monitor_passphrase),
+        ("set-edge-passphrase", None) => with_settings(&config_path, set_edge_passphrase),
         ("monitor", None) => with_settings(&config_path, monitor_client),
         ("serve", None) => with_settings(&config_path, |s| serve(s, &config_path)),
         _ => {
@@ -209,6 +211,24 @@ fn set_monitor_passphrase(settings: Settings) -> ExitCode {
     }
 }
 
+fn set_edge_passphrase(settings: Settings) -> ExitCode {
+    let phrase = match read_stdin_line() {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    match web_safe_block::edge_auth::write_passphrase_file(&settings.edge_passphrase_path, &phrase)
+    {
+        Ok(()) => {
+            eprintln!(
+                "web-safe-block: wrote edge pass phrase hash to {}; restart serve to use it",
+                settings.edge_passphrase_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
 /// Connect to `monitor_addr` (unix or TCP) and copy its JSON event lines
 /// to stdout. Answers the `auth_required` challenge when the server sends
 /// one: the phrase comes from the TTY with echo off when stdin is a
@@ -336,10 +356,12 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
         settings.monitor_addr.clone(),
         settings.monitor_queue_len,
     );
-    if settings.edge_secret.is_empty() {
-        web_safe_block::log_err(
-            "web-safe-block: warning: edge_secret is empty, so CF-Connecting-IP is trusted from any loopback peer: any local process (including the protected app) can choose the client IP used for the login rate limit, the monitor and X-Forwarded-For",
-        );
+    if !settings.edge_passphrase_path.exists() {
+        web_safe_block::log_err(&format!(
+            "web-safe-block: warning: no edge pass phrase file at {}, so CF-Connecting-IP is trusted from any loopback peer: any local process (including the protected app) can choose the client IP used for the login rate limit, the monitor and X-Forwarded-For; create one with: web-safe-block{} set-edge-passphrase < phrase.txt",
+            settings.edge_passphrase_path.display(),
+            c_flag(config_path)
+        ));
         if !settings.listen_addr.ip().to_canonical().is_loopback() {
             web_safe_block::log_err(&format!(
                 "web-safe-block: warning: listen_addr {} is not a loopback address; CF-Connecting-IP is only trusted from loopback peers, so clients reaching it directly are rate-limited by their own address",

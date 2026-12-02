@@ -26,12 +26,11 @@ users_db = "users.db"
 # Public-facing address (point Cloudflare Tunnel here).
 listen_addr = "127.0.0.1:8080"
 
-# Shared secret proving a request came through your CDN edge. Set it to the
-# value your Cloudflare Request Header Transform Rule puts in the
-# X-WSB-Edge-Auth header (e.g. `openssl rand -hex 32`); every request then
-# needs that header or it is refused with 403. Empty: CF-Connecting-IP is
-# trusted from loopback peers only, and any local process can forge it.
-edge_secret = ""
+# Edge authentication is not a config setting. Create edge_passphrase next to
+# this file with `set-edge-passphrase`, and configure your CDN edge to stamp
+# that phrase in X-WSB-Edge-Auth; every request then needs that header or it is
+# refused with 403. Without the file: CF-Connecting-IP is trusted from loopback
+# peers only, and any local process can forge it.
 
 # Protected server: http://host:port (no path), or unix:/absolute/path.sock.
 upstream = "http://127.0.0.1:3000"
@@ -77,7 +76,6 @@ upstream_max_buf_size = 65536
 struct RawSettings {
     users_db: PathBuf,
     listen_addr: SocketAddr,
-    edge_secret: String,
     upstream: String,
     front_page_message: String,
     session_ttl_secs: u64,
@@ -95,8 +93,9 @@ pub struct Settings {
     /// Resolved against the config file's directory.
     pub users_db: PathBuf,
     pub listen_addr: SocketAddr,
-    /// Shared edge secret; empty means the loopback-trust rule applies.
-    pub edge_secret: String,
+    /// Edge pass phrase hash file, next to the config file (fixed name;
+    /// not a config key).
+    pub edge_passphrase_path: PathBuf,
     pub upstream: Upstream,
     pub front_page_message: String,
     pub session_ttl_secs: u64,
@@ -117,14 +116,7 @@ impl std::fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("users_db", &self.users_db)
             .field("listen_addr", &self.listen_addr)
-            .field(
-                "edge_secret",
-                &if self.edge_secret.is_empty() {
-                    "<empty>"
-                } else {
-                    "<redacted>"
-                },
-            )
+            .field("edge_passphrase_path", &self.edge_passphrase_path)
             .field("upstream", &self.upstream)
             .field("front_page_message", &self.front_page_message)
             .field("session_ttl_secs", &self.session_ttl_secs)
@@ -162,7 +154,7 @@ pub fn load(path: &Path) -> Result<Settings, String> {
         }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    // The file may hold the edge secret and names the pass-phrase files.
+    // The file names the pass-phrase files, which hold credential hashes.
     users::warn_if_files_exposed(&[path.to_path_buf()]);
     let raw: RawSettings = toml::from_str(&text)
         .map_err(|e| format!("invalid config file {}: {e}", path.display()))?;
@@ -180,14 +172,6 @@ pub fn load(path: &Path) -> Result<Settings, String> {
     };
     if raw.users_db.as_os_str().is_empty() {
         return Err(bad("users_db must not be empty".into()));
-    }
-    if !raw.edge_secret.is_empty()
-        && (raw.edge_secret.len() < 32 || !raw.edge_secret.bytes().all(|b| b.is_ascii_graphic()))
-    {
-        return Err(bad(
-            "edge_secret must be empty or at least 32 printable ASCII characters (no spaces)"
-                .into(),
-        ));
     }
     if raw.monitor_queue_len == 0 {
         return Err(bad("monitor_queue_len must be at least 1".into()));
@@ -222,6 +206,10 @@ pub fn load(path: &Path) -> Result<Settings, String> {
         Some(dir) if raw.users_db.is_relative() => dir.join(&raw.users_db),
         _ => raw.users_db,
     };
+    let edge_passphrase_path = path
+        .parent()
+        .map(|dir| dir.join(crate::edge_auth::EDGE_PASSPHRASE_FILE))
+        .unwrap_or_else(|| PathBuf::from(crate::edge_auth::EDGE_PASSPHRASE_FILE));
     let monitor_passphrase_path = path
         .parent()
         .map(|dir| dir.join(crate::monitor_auth::MONITOR_PASSPHRASE_FILE))
@@ -229,7 +217,7 @@ pub fn load(path: &Path) -> Result<Settings, String> {
     Ok(Settings {
         users_db,
         listen_addr: raw.listen_addr,
-        edge_secret: raw.edge_secret,
+        edge_passphrase_path,
         upstream,
         front_page_message: raw.front_page_message,
         session_ttl_secs: raw.session_ttl_secs,
@@ -245,7 +233,7 @@ pub fn load(path: &Path) -> Result<Settings, String> {
 }
 
 /// Write [`DEFAULT_CONFIG`] to `path`, refusing to overwrite an existing
-/// file. The file is created owner-only (0600): it can hold a secret.
+/// file. The file is created owner-only (0600), like the credential files beside it.
 pub fn write_default(path: &Path) -> Result<(), String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -310,6 +298,8 @@ mod tests {
             s.monitor_addr,
             crate::monitor::MonitorAddr::Unix(dir.join("monitor.sock"))
         );
+        assert_eq!(s.edge_passphrase_path, dir.join("edge_passphrase"));
+        assert_eq!(s.monitor_passphrase_path, dir.join("monitor-passphrase"));
         assert_eq!(s.monitor_queue_len, 100);
         assert_eq!(s.max_header_size, 16384);
         assert_eq!(s.max_buf_size, 16384);
@@ -343,38 +333,20 @@ mod tests {
 
     #[test]
     fn missing_setting() {
-        for key in ["cookie_secure", "edge_secret", "upstream_max_buf_size"] {
+        for key in ["cookie_secure", "upstream", "upstream_max_buf_size"] {
             let err = load_str(&replace(key, "")).unwrap_err();
             assert!(err.contains(key), "{key}: {err}");
         }
     }
 
     #[test]
-    fn edge_secret_validation() {
-        // Too short, and a value with a space, are rejected.
-        for line in [
-            "edge_secret = \"short\"",
-            "edge_secret = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
-            "edge_secret = \"a aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
-        ] {
-            let err = load_str(&replace("edge_secret", line)).unwrap_err();
-            assert!(err.contains("edge_secret"), "{line}: {err}");
-        }
-        // 32 printable characters are accepted; empty stays the default.
-        let s = load_str(&replace(
-            "edge_secret",
-            "edge_secret = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
-        ))
-        .unwrap();
-        assert_eq!(s.edge_secret.len(), 32);
-        let s = load_str(DEFAULT_CONFIG).unwrap();
-        assert!(s.edge_secret.is_empty());
-    }
-
-    #[test]
     fn unknown_setting() {
         let err = load_str(&format!("{DEFAULT_CONFIG}\nlisten_port = 1\n")).unwrap_err();
         assert!(err.contains("listen_port"), "{err}");
+        // edge_secret was removed in favour of edge_passphrase; strict config
+        // rejects the old key rather than silently keeping a plaintext secret.
+        let err = load_str(&format!("{DEFAULT_CONFIG}\nedge_secret = \"x\"\n")).unwrap_err();
+        assert!(err.contains("edge_secret"), "{err}");
     }
 
     #[test]
@@ -498,22 +470,6 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(s.upstream, "http://127.0.0.1:3000/".parse().unwrap());
-    }
-
-    #[test]
-    fn debug_redacts_edge_secret() {
-        let secret = "correct-horse-secret-0123456789abcdef!!";
-        let s = load_str(&replace(
-            "edge_secret",
-            &format!("edge_secret = \"{secret}\""),
-        ))
-        .unwrap();
-        let dbg = format!("{s:?}");
-        assert!(!dbg.contains(secret), "{dbg}");
-        assert!(dbg.contains("<redacted>"), "{dbg}");
-        // An empty secret prints <empty>, never a blank-looking value.
-        let s = load_str(&replace("edge_secret", "edge_secret = \"\"")).unwrap();
-        assert!(format!("{s:?}").contains("<empty>"));
     }
 
     #[test]

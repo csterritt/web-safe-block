@@ -866,9 +866,9 @@ async fn host_header_validated() {
 
 /// Client-supplied forwarding headers are stripped; only the gate's own
 /// X-Forwarded-* stamps reach upstream, and a duplicated CF-Connecting-IP
-/// fails closed to the peer address. Runs under `edge_secret = ""`, so
+/// fails closed to the peer address. Runs without an edge pass phrase file, so
 /// believing a loopback client's CF-Connecting-IP here is the documented
-/// empty-secret loopback-trust contract (see edge_secret_gates_and_trusts_cf_ip).
+/// no-file loopback-trust contract (see edge_passphrase_gates_and_trusts_cf_ip).
 #[tokio::test]
 async fn forwarding_headers_scrubbed() {
     let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
