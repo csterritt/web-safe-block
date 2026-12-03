@@ -289,7 +289,7 @@ pub(crate) async fn login(
             // closure so a cancelled request cannot release it mid-write.
             let writes = state.session_writes.clone().lock_owned().await;
             let st = state.clone();
-            let user_name = user.name.clone();
+            let user_name = user.clone();
             let cookie_string = hash_token(&token);
             let saved = tokio::task::spawn_blocking(move || {
                 let mut last_created = writes;
@@ -373,7 +373,7 @@ pub(crate) async fn login(
                 ))
                 .unwrap(),
             );
-            with_outcome(resp, EventKind::LoginSucceeded, Some(user.name))
+            with_outcome(resp, EventKind::LoginSucceeded, Some(user))
         }
     }
 }

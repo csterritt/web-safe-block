@@ -2,7 +2,7 @@
 
 _**This file is the living source of truth for the design.** The interactive atlas (`atlas.html`) is built from the same data; edit this file and rebuild, never the outputs._
 
-_Question status: **0 open · 25 resolved**._
+_Question status: **0 open · 24 resolved**._
 
 ## One paragraph
 
@@ -159,23 +159,22 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **In one line.** The sqlite file of who may enter — salted phrase hashes only, never phrases.
 
-**What it does.** The list of people allowed in. It stores each user name, a random salt, the Argon2id hash of their normalized phrase, and an admin flag — not the phrase itself. The gate asks it "does this name + phrase verify?" on every login.
+**What it does.** The list of people allowed in. It stores each user name, a random salt, and the Argon2id hash of their normalized phrase — not the phrase itself. The gate asks it "does this name + phrase verify?" on every login.
 
-**How it's built.** `users.db`: `UserStore` opens it read-write for `serve` (it also writes the `sessions` table there — which carries a `created` stamp and cascades on user delete); `list-users` opens it read-only (`open_read_only`, SQLITE_OPEN_READ_ONLY); `add-user` creates and writes it — stdin lines are capped at 1024 bytes (over-long ones are discarded unread) and users are Argon2-hashed then inserted in **batches of 64**, one immediate transaction each, so no write lock is held while hashing or reading stdin — a failure part-way reports how many were added, `remove-user NAME` deletes the user and their sessions in one transaction. It runs in **WAL mode** — users.db-wal/-shm are part of the database — for Litestream backups, with a 5s busy timeout. A db whose `PRAGMA user_version` stamp isn't the current schema version (stamped at creation) is **refused, not migrated**, and so is one whose structure doesn't match: exact column sets (name, declared type, NOT NULL), `users.user_name` UNIQUE COLLATE NOCASE, `sessions.cookie_string` UNIQUE, and the `ON DELETE CASCADE` foreign key — checked via PRAGMAs before WAL conversion, so a rejected db never gains -wal/-shm; new files are created mode 0600 and an over-exposed one earns a warning. Phrases are **normalized — whitespace stripped, lower-cased** — then hashed with **Argon2id (12 MiB, t=3, p=1, 32-byte out) under a per-user salt**, serialized so at most one hash runs at a time. Names are 1–64 printable ASCII, UNIQUE, and matched case-insensitively; a lookup for an unknown name still hashes against a dummy salt so timing does not reveal it. Names containing "admin" set the flag; new phrases need ≥20 non-whitespace chars, a digit, and punctuation.
+**How it's built.** `users.db`: `UserStore` opens it read-write for `serve` (it also writes the `sessions` table there — which carries a `created` stamp and cascades on user delete); `list-users` opens it read-only (`open_read_only`, SQLITE_OPEN_READ_ONLY); `add-user` creates and writes it — stdin lines are capped at 1024 bytes (over-long ones are discarded unread) and users are Argon2-hashed then inserted in **batches of 64**, one immediate transaction each, so no write lock is held while hashing or reading stdin — a failure part-way reports how many were added, `remove-user NAME` deletes the user and their sessions in one transaction. It runs in **WAL mode** — users.db-wal/-shm are part of the database — for Litestream backups, with a 5s busy timeout. A db whose `PRAGMA user_version` stamp isn't the current schema version (stamped at creation) is **refused, not migrated**, and so is one whose structure doesn't match: exact column sets (name, declared type, NOT NULL), `users.user_name` UNIQUE COLLATE NOCASE, `sessions.cookie_string` UNIQUE, and the `ON DELETE CASCADE` foreign key — checked via PRAGMAs before WAL conversion, so a rejected db never gains -wal/-shm; new files are created mode 0600 and an over-exposed one earns a warning. Phrases are **normalized — whitespace stripped, lower-cased** — then hashed with **Argon2id (12 MiB, t=3, p=1, 32-byte out) under a per-user salt**, serialized so at most one hash runs at a time. Names are 1–64 printable ASCII, UNIQUE, and matched case-insensitively; a lookup for an unknown name still hashes against a dummy salt so timing does not reveal it. New phrases need ≥20 non-whitespace chars, a digit, and punctuation.
 
 **Steps in execution.**
 
 1. **Normalize** — Drop all whitespace, lower-case ("Open Sesame" == "opensesame").
 2. **Hash** — Argon2id of the normalized phrase under a per-user salt — that hex is what is stored.
 3. **Lookup** — SELECT row WHERE user_name = ?1, then verify the Argon2id hash in constant time.
-4. **Manage** — add-user inserts; remove-user deletes the row and its sessions; list-users prints names + flags.
+4. **Manage** — add-user inserts; remove-user deletes the row and its sessions; list-users prints names.
 
 **Questions.**
 
 - ~~**Q-U1** There is no remove-user or phrase-rotation command — revoking someone means editing users.db by hand. Acceptable?~~ ✓ remove-user NAME deletes the row — and now their sessions too (2026-11). A running serve drops those sessions on its next 60s reload; phrase rotation is still add-then-remove.
-- ~~**Q-U2** The is_admin flag is stored and shown by list-users but serve never reads it for authorization — what should admins be able to do?~~ ✓ Nothing for now — the flag is kept and listed but grants no extra rights; serve treats admins like any user (2026-11-23).
-- ~~**Q-U3** Why not a per-user salt on the hash?~~ ✓ Done — the move to user name + phrase (commit c3f8099) gave a name to salt against: Argon2id with a random per-user salt replaced unsalted SHA-512 (ADR 0001 superseded).
-- ~~**Q-U4** add-user holds the WAL write lock across stdin reads and every Argon2 hash — a large batch stalls serve logins past the 5s busy timeout, and the deferred read-then-write can fail SQLITE_BUSY outright. Hash first, then insert in one immediate transaction?~~ ✓ Fixed — lines are validated and hashed with no transaction open (concurrent writers proceed), then BEGIN IMMEDIATE inserts them with ON CONFLICT DO NOTHING (review-4 finding 2, fixed); since 2026-11-29 commits happen in batches of 64 lines and stdin lines are capped at 1024 bytes.
+- ~~**Q-U2** Why not a per-user salt on the hash?~~ ✓ Done — the move to user name + phrase (commit c3f8099) gave a name to salt against: Argon2id with a random per-user salt replaced unsalted SHA-512 (ADR 0001 superseded).
+- ~~**Q-U3** add-user holds the WAL write lock across stdin reads and every Argon2 hash — a large batch stalls serve logins past the 5s busy timeout, and the deferred read-then-write can fail SQLITE_BUSY outright. Hash first, then insert in one immediate transaction?~~ ✓ Fixed — lines are validated and hashed with no transaction open (concurrent writers proceed), then BEGIN IMMEDIATE inserts them with ON CONFLICT DO NOTHING (review-4 finding 2, fixed); since 2026-11-29 commits happen in batches of 64 lines and stdin lines are capped at 1024 bytes.
 
 ### Through to the app
 
@@ -232,7 +231,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 1. **Configure** — write-config emits a commented config.toml; refuses to overwrite.
 2. **Populate** — add-user reads "name pass phrase…" lines from stdin.
-3. **Maintain** — list-users shows names + admin flags; remove-user NAME deletes the user and their sessions.
+3. **Maintain** — list-users shows names; remove-user NAME deletes the user and their sessions.
 4. **Run** — serve binds the public port and the monitor endpoint.
 5. **Watch** — web-safe-block monitor answers auth_required (TTY echo-off or piped stdin) and streams the events to stdout.
 
@@ -249,7 +248,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 1. **write-config** — Emit defaults with comments; refuse to overwrite an existing file.
 2. **add-user** — Per stdin line: first word = name, rest = phrase; weak or duplicate lines skipped; any skip fails the exit code.
 3. **remove-user NAME** — Deletes the row and its sessions in one transaction; errors if the name is not found.
-4. **list-users** — Print user_name + is_admin, sorted by name.
+4. **list-users** — Print user names, sorted.
 5. **set-monitor-passphrase** — Read one phrase line from stdin; write its argon2id hash to monitor-passphrase (0600, atomic rename).
 6. **set-edge-passphrase** — Read one phrase line from stdin; write its normalized argon2id hash to edge_passphrase (0600, atomic rename).
 7. **monitor** — Connect to monitor_addr (unix or TCP); answer auth_required when challenged (TTY echo-off or piped stdin); stream events to stdout.
@@ -330,7 +329,7 @@ Payload shapes are what the design implies, not measured traffic.
 | 2 | CF → G | name + phrase + client IP | `{"headers":{"cf-connecting-ip":"203.0.113.9"}}` |
 | 3 | G → R | reserve attempt | `{"key":"203.0.113.9","in_window":0}` |
 | 4 | G → U | SELECT by user_name + Argon2id verify | `{"user_name":"chris"}` |
-| 5 | U → G | user row | `{"user_name":"chris","is_admin":false}` |
+| 5 | U → G | user row | `{"user_name":"chris"}` |
 | 6 | G → S | insert session (users.db first, then map) | `{"token":"9f3a…(32B hex)","stored":"sha256(9f3a…)","user":"chris","created":"<unix µs>","ttl_secs":15552000}` |
 | 7 | G → CF | 303 + Set-Cookie | `{"set_cookie":"__Host-wsb_session=9f3a…; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000; Secure"}` |
 | 8 | CF → BR | redirect | `{"status":303,"location":"/"}` |
@@ -396,9 +395,8 @@ Reference by ID. ✓ resolved (with date) · otherwise open.
 - ~~**Q-R2**~~ (R) ✓ Yes — reserve_attempt takes the slot under one lock, then refund/clear reconciles (review-1 finding 7, fixed).
 - ~~**Q-R3**~~ (R) ✓ IPv6 clients now rate-limit per /64 (rate_limit_key; IPv4-mapped IPv6 folds to plain IPv4) — deliberately no per-user-name throttle, which would let anyone lock a user out (review-4 finding 4, fixed).
 - ~~**Q-U1**~~ (U) ✓ remove-user NAME deletes the row — and now their sessions too (2026-11). A running serve drops those sessions on its next 60s reload; phrase rotation is still add-then-remove.
-- ~~**Q-U2**~~ (U) ✓ Nothing for now — the flag is kept and listed but grants no extra rights; serve treats admins like any user (2026-11-23).
-- ~~**Q-U3**~~ (U) ✓ Done — the move to user name + phrase (commit c3f8099) gave a name to salt against: Argon2id with a random per-user salt replaced unsalted SHA-512 (ADR 0001 superseded).
-- ~~**Q-U4**~~ (U) ✓ Fixed — lines are validated and hashed with no transaction open (concurrent writers proceed), then BEGIN IMMEDIATE inserts them with ON CONFLICT DO NOTHING (review-4 finding 2, fixed); since 2026-11-29 commits happen in batches of 64 lines and stdin lines are capped at 1024 bytes.
+- ~~**Q-U2**~~ (U) ✓ Done — the move to user name + phrase (commit c3f8099) gave a name to salt against: Argon2id with a random per-user salt replaced unsalted SHA-512 (ADR 0001 superseded).
+- ~~**Q-U3**~~ (U) ✓ Fixed — lines are validated and hashed with no transaction open (concurrent writers proceed), then BEGIN IMMEDIATE inserts them with ON CONFLICT DO NOTHING (review-4 finding 2, fixed); since 2026-11-29 commits happen in batches of 64 lines and stdin lines are capped at 1024 bytes.
 - ~~**Q-F1**~~ (F) ✓ No — inbound forwarding headers are discarded and rebuilt from verified proxy metadata (review-1 finding 1, fixed).
 - ~~**Q-F2**~~ (F) ✓ Fixed — a 60s body-idle timeout (IdleTimeoutBody) ends stalled streams, and a 256-permit semaphore bounds concurrent upstream requests (commit f5285b2).
 - ~~**Q-F3**~~ (F) ✓ Fixed — a custom accept loop (src/server.rs) wraps each connection in StallTimeoutIo: a write stalled 60s fails the connection, plus a 30s header-read timeout; a stalled client frees its permit (review-4 finding 5, fixed).

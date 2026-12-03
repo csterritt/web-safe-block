@@ -14,7 +14,7 @@ This program, `web-safe-block`, is a simple Rust program that gates access to a 
 
 It doesn't do TLS termination, so it's meant to be run behind a Cloudflare tunnel or some other such service.
 
-Notably, the admin is handled through command-line tools, not through the web interface. So the admin can set up reasonable pass phrases, and there is no facility for users to change their own pass phrases.
+Notably, administration is handled through command-line tools, not through the web interface. So the operator can set up reasonable pass phrases, and there is no facility for users to change their own pass phrases.
 
 ### Usage
 
@@ -29,7 +29,7 @@ cargo build --release
 # Add users: one per line, "user-name pass phrase words...".
 ./target/release/web-safe-block add-user <<'EOF'
 chris correct horse battery staple 42!
-site-admin Purple Monkey Dishwasher, 1999.
+sam Purple Monkey Dishwasher, 1999.
 EOF
 
 # Remove a user:
@@ -81,7 +81,6 @@ Reads lines from stdin into the users database, creating it if needed. Each line
 - New pass phrases must have at least 20 non-whitespace characters, at least one ASCII digit, and at least one ASCII punctuation character. Lines with weaker phrases are reported and skipped.
 - The database stores a random per-user salt and an Argon2id hash (12 MiB, 3 passes, 1 lane) of the normalized phrase, not the phrase itself. Each line therefore takes a noticeable fraction of a second to add.
 - User names must be 1–64 printable ASCII characters (`!`–`~`) and unique (case-insensitive), including against users already in the database. Pass phrases do not need to be unique.
-- A user whose name contains `admin` (any case) is an admin. The flag is stored and shown by `list-users` but currently grants nothing extra — `serve` treats admins like any other user.
 - Blank lines are ignored. Bad lines (no phrase, weak phrase, or a name that duplicates an existing user or an earlier line — case-insensitively) are reported on stderr and skipped. The other lines are still added, and the command exits with status 1 if anything was skipped.
 
 Speed: one hash took about 16 ms in a release build on the development machine. That's quicker than password hashes are usually tuned for, so it's worth timing on your actual server. If it's also fast there, you can raise the passes (ARGON2_T_COST in `src/users.rs`) rather than the memory.
@@ -92,7 +91,7 @@ Speed: one hash took about 16 ms in a release build on the development machine. 
 
 #### `list-users`
 
-`web-safe-block list-users` prints one line per user — `user_name`, a tab, then `is_admin` (`true`/`false`) — sorted by name. It exits with an error if the users database is missing or empty.
+`web-safe-block list-users` prints one user name per line, sorted by name. It exits with an error if the users database is missing or empty.
 
 #### `set-edge-passphrase`
 

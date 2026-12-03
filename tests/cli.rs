@@ -213,7 +213,7 @@ fn cli_add_user() {
     let dir = config_dir();
     let out = run_add_user(
         &dir,
-        "alice Open Sesame Number Forty 4!\nadmin-bob  Big Secret Phrase Number 99!\n",
+        "alice Open Sesame Number Forty 4!\nbob  Big Secret Phrase Number 99!\n",
     );
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("added 2 user(s), skipped 0"));
@@ -232,34 +232,26 @@ fn cli_add_user() {
     let store = UserStore::open(&dir.join(users::DB_FILE)).unwrap();
     assert!(
         store
-            .lookup("admin-bob", "big secret phrase number 99!")
+            .lookup("bob", "big secret phrase number 99!")
             .unwrap()
-            .unwrap()
-            .is_admin
+            .is_some()
     );
     assert!(
-        !store
+        store
             .lookup("alice", "open sesame number forty 4!")
             .unwrap()
-            .unwrap()
-            .is_admin
+            .is_some()
     );
     // carol shares alice's phrase and logs in with it too.
     assert_eq!(
         store
             .lookup("carol", "open sesame number forty 4!")
-            .unwrap()
-            .unwrap()
-            .name,
-        "carol"
+            .unwrap(),
+        Some("carol".into())
     );
     assert_eq!(
-        store
-            .lookup("dave", "fine but good enough 88!")
-            .unwrap()
-            .unwrap()
-            .name,
-        "dave"
+        store.lookup("dave", "fine but good enough 88!").unwrap(),
+        Some("dave".into())
     );
     assert!(
         store
@@ -274,7 +266,7 @@ fn cli_remove_user() {
     let dir = config_dir();
     let out = run_add_user(
         &dir,
-        "alice Correct-Horse-Battery-42\nadmin-bob Big Secret Phrase Number 99!\n",
+        "alice Correct-Horse-Battery-42\nbob Big Secret Phrase Number 99!\n",
     );
     assert!(out.status.success(), "{out:?}");
 
@@ -307,14 +299,14 @@ fn cli_remove_user() {
     );
     assert!(
         store
-            .lookup("admin-bob", "big secret phrase number 99!")
+            .lookup("bob", "big secret phrase number 99!")
             .unwrap()
             .is_some()
     );
 
     // Removing the last user leaves a database `serve` refuses.
     let out = bin()
-        .args(["remove-user", "admin-bob"])
+        .args(["remove-user", "bob"])
         .current_dir(&dir)
         .output()
         .unwrap();
@@ -342,13 +334,13 @@ fn cli_list_users() {
 
     run_add_user(
         &dir,
-        "alice Correct-Horse-Battery-42\nadmin-bob Big Secret Phrase Number 99!\n",
+        "alice Correct-Horse-Battery-42\nbob Big Secret Phrase Number 99!\n",
     );
     let out = bin().arg("list-users").current_dir(&dir).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines, ["admin-bob\ttrue", "alice\tfalse"], "{stdout}");
+    assert_eq!(lines, ["alice", "bob"], "{stdout}");
 }
 
 /// A users_db path that is a dangling symlink is never followed: SQLite

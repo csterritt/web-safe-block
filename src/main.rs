@@ -17,7 +17,7 @@ commands:
   write-config            write a config file with default values (refuses to overwrite)
   add-user                read 'user-name pass phrase words...' lines from stdin into the users database
   remove-user NAME        remove NAME from the users database
-  list-users              show user_name and is_admin for every user
+  list-users              show all user names
   set-monitor-passphrase  read one pass phrase line from stdin and store its hash for the monitor
   set-edge-passphrase     read one pass phrase line from stdin and store its hash for CDN edge authentication
   monitor                 connect to monitor_addr and stream its JSON event lines to stdout
@@ -144,8 +144,8 @@ fn list_users(settings: Settings) -> ExitCode {
     };
     match users::list_users(&conn) {
         Ok(users) => {
-            for u in users {
-                println!("{}\t{}", u.name, u.is_admin);
+            for name in users {
+                println!("{name}");
             }
             ExitCode::SUCCESS
         }

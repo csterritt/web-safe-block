@@ -19,13 +19,12 @@ use crate::util::{LockExt, to_hex};
 pub const DB_FILE: &str = "users.db";
 
 /// `PRAGMA user_version` stamped at creation; any other value is rejected.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS users (
     user_name   TEXT    NOT NULL UNIQUE COLLATE NOCASE,
     salt        TEXT    NOT NULL,
-    pass_phrase TEXT    NOT NULL,
-    is_admin    BOOLEAN NOT NULL
+    pass_phrase TEXT    NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
     user_name     TEXT    NOT NULL REFERENCES users(user_name) ON DELETE CASCADE,
@@ -270,7 +269,6 @@ fn schema_problem(
                 ("user_name", "TEXT"),
                 ("salt", "TEXT"),
                 ("pass_phrase", "TEXT"),
-                ("is_admin", "BOOLEAN"),
             ],
         ),
         (
@@ -549,14 +547,9 @@ pub fn remove_user(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
 }
 
 /// Every user, sorted by name.
-pub fn list_users(conn: &Connection) -> rusqlite::Result<Vec<User>> {
-    conn.prepare("SELECT user_name, is_admin FROM users ORDER BY user_name")?
-        .query_map([], |r| {
-            Ok(User {
-                name: r.get(0)?,
-                is_admin: r.get(1)?,
-            })
-        })?
+pub fn list_users(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare("SELECT user_name FROM users ORDER BY user_name")?
+        .query_map([], |r| r.get(0))?
         .collect()
 }
 
@@ -723,7 +716,6 @@ fn add_users_inner(
             *skipped += 1;
             continue;
         }
-        let is_admin = name.to_lowercase().contains("admin");
         let salt = new_salt();
         match hash_phrase(&salt, &phrase) {
             Ok(hash) => {
@@ -733,7 +725,6 @@ fn add_users_inner(
                     name: name.to_string(),
                     salt,
                     hash,
-                    is_admin,
                 });
             }
             Err(e) => {
@@ -758,7 +749,6 @@ struct Pending {
     name: String,
     salt: String,
     hash: String,
-    is_admin: bool,
 }
 
 /// Insert the hashed batch in one IMMEDIATE transaction; a concurrent
@@ -782,9 +772,9 @@ fn commit_users(
     let mut messages = Vec::new();
     for p in pending {
         let changed = tx.execute(
-            "INSERT INTO users (user_name, salt, pass_phrase, is_admin) \
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(user_name) DO NOTHING",
-            params![p.name, p.salt, p.hash, p.is_admin],
+            "INSERT INTO users (user_name, salt, pass_phrase) \
+             VALUES (?1, ?2, ?3) ON CONFLICT(user_name) DO NOTHING",
+            params![p.name, p.salt, p.hash],
         )?;
         if changed == 0 {
             let _ = writeln!(
@@ -810,12 +800,6 @@ fn user_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     })
     .optional()
     .map(|r| r.is_some())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct User {
-    pub name: String,
-    pub is_admin: bool,
 }
 
 /// A session row: the SHA-256 of the cookie token, its user, its expiry, and
@@ -927,15 +911,16 @@ impl UserStore {
         )
     }
 
-    /// The user named `user_name` (case-insensitive) if `phrase` matches their
-    /// salted hash; None for an unknown name or wrong phrase. Always runs one
-    /// Argon2 hash so response time doesn't reveal whether the name exists.
-    pub fn lookup(&self, user_name: &str, phrase: &str) -> rusqlite::Result<Option<User>> {
+    /// The stored spelling of `user_name` (matched case-insensitively) if
+    /// `phrase` matches its salted hash; None for an unknown name or wrong
+    /// phrase. Always runs one Argon2 hash so response time doesn't reveal
+    /// whether the name exists.
+    pub fn lookup(&self, user_name: &str, phrase: &str) -> rusqlite::Result<Option<String>> {
         let row = self
             .conn
             .lock_or_recover()
             .query_row(
-                "SELECT user_name, salt, pass_phrase, is_admin FROM users \
+                "SELECT user_name, salt, pass_phrase FROM users \
                  WHERE user_name = ?1",
                 [user_name.trim()],
                 |r| {
@@ -943,7 +928,6 @@ impl UserStore {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, bool>(3)?,
                     ))
                 },
             )
@@ -951,7 +935,7 @@ impl UserStore {
         // Callers serialize hashing (Config::hash_slot) so at most one
         // 12 MiB Argon2 run happens at a time.
         match row {
-            Some((name, salt, hash, is_admin)) => {
+            Some((name, salt, hash)) => {
                 // A stored row whose salt cannot be hashed is a data error.
                 let ok = verify_phrase(&salt, phrase, &hash).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
@@ -960,7 +944,7 @@ impl UserStore {
                         Box::new(e),
                     )
                 })?;
-                Ok(ok.then_some(User { name, is_admin }))
+                Ok(ok.then_some(name))
             }
             None => {
                 let _ = hash_phrase(DUMMY_SALT, phrase);
@@ -1064,7 +1048,7 @@ mod tests {
                      ALICE Yet Another Valid Phrase 88!\n\
                      carol\n\
                      mallory weak\n\
-                     SuperAdmin  Very  Long  Admin  Pass  Phrase 9!\n";
+                     zoe  Very  Long  Pass  Phrase 9!\n";
         let mut err = Vec::new();
         let (added, skipped) = add_users(&conn, input.as_bytes(), &mut err).unwrap();
         let err = String::from_utf8(err).unwrap();
@@ -1075,10 +1059,10 @@ mod tests {
         assert!(err.contains("line 7: skipped: pass phrase for 'mallory' is too weak"));
         assert!(!err.to_lowercase().contains("staple"));
 
-        let rows: Vec<(String, String, String, bool)> = conn
-            .prepare("SELECT user_name, salt, pass_phrase, is_admin FROM users ORDER BY rowid")
+        let rows: Vec<(String, String, String)> = conn
+            .prepare("SELECT user_name, salt, pass_phrase FROM users ORDER BY rowid")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
@@ -1089,7 +1073,6 @@ mod tests {
             rows[0].2,
             hash_phrase(&rows[0].1, "correcthorsebatterystaple42!").unwrap()
         );
-        assert!(!rows[0].3);
         // bob may share alice's phrase, but his salt and hash differ.
         assert_eq!(rows[1].0, "bob");
         assert_eq!(
@@ -1098,8 +1081,7 @@ mod tests {
         );
         assert_ne!(rows[0].1, rows[1].1);
         assert_ne!(rows[0].2, rows[1].2);
-        assert_eq!(rows[2].0, "SuperAdmin");
-        assert!(rows[2].3);
+        assert_eq!(rows[2].0, "zoe");
     }
 
     #[test]
@@ -1384,8 +1366,8 @@ mod tests {
                 let conn = Connection::open(&self.path).unwrap();
                 conn.busy_timeout(Duration::ZERO).unwrap();
                 conn.execute(
-                    "INSERT INTO users (user_name, salt, pass_phrase, is_admin) \
-                     VALUES ('concurrent', 's', 'h', 0)",
+                    "INSERT INTO users (user_name, salt, pass_phrase) \
+                     VALUES ('concurrent', 's', 'h')",
                     [],
                 )
                 .expect("concurrent write while stdin is still open");
@@ -1444,7 +1426,7 @@ mod tests {
 
     #[test]
     fn wrong_schema_version_rejected() {
-        for v in [0, 2] {
+        for v in [0, 1, 3] {
             let (_dir, path) = versioned_db(VALID_USERS, v);
             for err in [
                 open_for_add(&path).map(|_| ()).unwrap_err(),
@@ -1518,8 +1500,7 @@ mod tests {
     const VALID_USERS: &str = "CREATE TABLE users (
         user_name   TEXT    NOT NULL UNIQUE COLLATE NOCASE,
         salt        TEXT    NOT NULL,
-        pass_phrase TEXT    NOT NULL,
-        is_admin    BOOLEAN NOT NULL
+        pass_phrase TEXT    NOT NULL
     )";
 
     #[test]
@@ -1528,25 +1509,22 @@ mod tests {
             (
                 "CREATE TABLE users (
                     user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                    salt TEXT NOT NULL,
-                    is_admin BOOLEAN NOT NULL
+                    salt TEXT NOT NULL
                 )",
                 "users is missing column pass_phrase",
             ),
             (
                 "CREATE TABLE users (
                     user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                    salt TEXT NOT NULL,
                     pass_phrase TEXT NOT NULL
                 )",
-                "users is missing column is_admin",
+                "users is missing column salt",
             ),
             (
                 "CREATE TABLE users (
                     user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     salt TEXT NOT NULL,
                     pass_phrase TEXT NOT NULL,
-                    is_admin BOOLEAN NOT NULL,
                     extra TEXT NOT NULL
                 )",
                 "users has unexpected column extra",
@@ -1555,8 +1533,7 @@ mod tests {
                 "CREATE TABLE users (
                     user_name TEXT NOT NULL UNIQUE,
                     salt TEXT NOT NULL,
-                    pass_phrase TEXT NOT NULL,
-                    is_admin BOOLEAN NOT NULL
+                    pass_phrase TEXT NOT NULL
                 )",
                 "users.user_name must be UNIQUE COLLATE NOCASE",
             ),
@@ -1564,8 +1541,7 @@ mod tests {
                 "CREATE TABLE users (
                     user_name TEXT NOT NULL,
                     salt TEXT NOT NULL,
-                    pass_phrase TEXT NOT NULL,
-                    is_admin BOOLEAN NOT NULL
+                    pass_phrase TEXT NOT NULL
                 )",
                 "users.user_name must be UNIQUE COLLATE NOCASE",
             ),
@@ -1573,8 +1549,7 @@ mod tests {
                 "CREATE TABLE users (
                     user_name TEXT,
                     salt TEXT NOT NULL,
-                    pass_phrase TEXT NOT NULL,
-                    is_admin BOOLEAN NOT NULL
+                    pass_phrase TEXT NOT NULL
                 )",
                 "users.user_name must be TEXT NOT NULL",
             ),
@@ -1602,8 +1577,7 @@ mod tests {
             "CREATE TABLE users (
                 user_name TEXT NOT NULL COLLATE NOCASE,
                 salt TEXT NOT NULL,
-                pass_phrase TEXT NOT NULL,
-                is_admin BOOLEAN NOT NULL
+                pass_phrase TEXT NOT NULL
             ); CREATE UNIQUE INDEX \"part-idx\" ON users(user_name)
                WHERE user_name != '';",
         );
@@ -1618,8 +1592,7 @@ mod tests {
             "CREATE TABLE users (
                 user_name TEXT NOT NULL COLLATE NOCASE,
                 salt TEXT NOT NULL,
-                pass_phrase TEXT NOT NULL,
-                is_admin BOOLEAN NOT NULL
+                pass_phrase TEXT NOT NULL
             ); CREATE UNIQUE INDEX expr_idx
                ON users(user_name COLLATE NOCASE, lower(salt));",
         );
@@ -1706,23 +1679,11 @@ mod tests {
         let conn = mem_db();
         add_users(
             &conn,
-            "bob Correct Horse Battery 42!\nadmin-alice Another Fine Phrase 77!\n".as_bytes(),
+            "bob Correct Horse Battery 42!\nalice Another Fine Phrase 77!\n".as_bytes(),
             &mut Vec::new(),
         )
         .unwrap();
-        assert_eq!(
-            list_users(&conn).unwrap(),
-            [
-                User {
-                    name: "admin-alice".into(),
-                    is_admin: true
-                },
-                User {
-                    name: "bob".into(),
-                    is_admin: false
-                },
-            ]
-        );
+        assert_eq!(list_users(&conn).unwrap(), ["alice", "bob"]);
     }
 
     #[test]
@@ -1736,7 +1697,7 @@ mod tests {
         assert!(UserStore::open(&path).unwrap_err().contains("no users"));
         add_users(
             &conn,
-            "admin1 Big Secret Phrase Number 99!\n".as_bytes(),
+            "bob1 Big Secret Phrase Number 99!\n".as_bytes(),
             &mut Vec::new(),
         )
         .unwrap();
@@ -1754,22 +1715,16 @@ mod tests {
         // Right name + right phrase -> the stored name.
         assert_eq!(
             store
-                .lookup("admin1", "  BIG secret phrase number 99! ")
+                .lookup("bob1", "  BIG secret phrase number 99! ")
                 .unwrap(),
-            Some(User {
-                name: "admin1".into(),
-                is_admin: true
-            })
+            Some("bob1".into())
         );
         // Name matching ignores case and surrounding whitespace.
         assert_eq!(
             store
-                .lookup("  ADMIN1  ", "big secret phrase number 99!")
+                .lookup("  BOB1  ", "big secret phrase number 99!")
                 .unwrap(),
-            Some(User {
-                name: "admin1".into(),
-                is_admin: true
-            })
+            Some("bob1".into())
         );
         // Wrong name with a right phrase -> None.
         assert_eq!(
@@ -1784,18 +1739,15 @@ mod tests {
         );
         // Right name with another user's phrase -> None.
         assert_eq!(
-            store.lookup("admin1", "another good phrase 77!").unwrap(),
+            store.lookup("bob1", "another good phrase 77!").unwrap(),
             None
         );
         // Alice's own phrase works for her.
         assert_eq!(
             store.lookup("alice", "another good phrase 77!").unwrap(),
-            Some(User {
-                name: "Alice".into(),
-                is_admin: false
-            })
+            Some("Alice".into())
         );
-        assert_eq!(store.lookup("admin1", "bigsecret!").unwrap(), None);
+        assert_eq!(store.lookup("bob1", "bigsecret!").unwrap(), None);
     }
 
     #[test]
