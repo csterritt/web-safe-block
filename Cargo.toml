@@ -7,6 +7,7 @@ rust-version = "1.89"
 [dependencies]
 argon2 = "0.6.0"
 axum = { version = "0.8.9", features = ["form"] }
+ctrlc = { version = "3.5.3", features = ["termination"] }
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["http1", "server"] }

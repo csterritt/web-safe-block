@@ -530,7 +530,7 @@ mod unix_tests {
         let (dir, path) = sock("m.sock");
         let (listener, _guard) = bind_monitor(&unix_addr(&path)).unwrap();
         let q = Arc::new(EventQueue::new(10));
-        spawn_monitor(listener, q.clone(), None).unwrap();
+        let _monitor = spawn_monitor(listener, q.clone(), None).unwrap();
         let mut e = ev("/x");
         e.kind = EventKind::LoginSucceeded;
         q.push(e);
@@ -578,7 +578,7 @@ mod unix_tests {
             MonitorAuth::from_phrase(PHRASE, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
         auth.timeout = Duration::from_secs(5);
         auth.fail_delay = Duration::from_millis(10);
-        spawn_monitor(listener, q.clone(), Some(Arc::new(auth))).unwrap();
+        let _monitor = spawn_monitor(listener, q.clone(), Some(Arc::new(auth))).unwrap();
 
         let connect = |phrase: &str| {
             use std::io::BufReader;

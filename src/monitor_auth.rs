@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! The monitor pass phrase: an Argon2id hash stored next to the config
-//! file, checked before a monitor client may see any events.
+//! The monitor pass phrase: an Argon2id PHC string stored next to the
+//! config file, checked before a monitor client may see any events.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -32,8 +32,9 @@ static VERIFY_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 /// A parsed monitor pass phrase hash. Verification runs under the shared
 /// Argon2 slot so at most one ~12 MiB run happens at a time process-wide.
 pub struct MonitorAuth {
-    salt: String,
-    hash: String,
+    /// The stored Argon2id PHC string; verification uses the cost
+    /// parameters encoded in it.
+    phc: String,
     /// Shared with login hashing (`Config::hash_slot`).
     pub hash_slot: Arc<tokio::sync::Mutex<()>>,
     /// Deadline for the client to send its phrase.
@@ -62,15 +63,14 @@ impl MonitorAuth {
             Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
         };
         users::warn_if_files_exposed(&[path.to_path_buf()]);
-        let (salt, hash) = crate::passphrase_file::parse(&text)
+        let phc = crate::passphrase_file::parse_phc(&text)
             .map_err(|m| format!("invalid monitor pass phrase file {}: {m}", path.display()))?;
-        Ok(Some(MonitorAuth::new(salt, hash, hash_slot)))
+        Ok(Some(MonitorAuth::new(phc, hash_slot)))
     }
 
-    fn new(salt: String, hash: String, hash_slot: Arc<tokio::sync::Mutex<()>>) -> MonitorAuth {
+    fn new(phc: String, hash_slot: Arc<tokio::sync::Mutex<()>>) -> MonitorAuth {
         MonitorAuth {
-            salt,
-            hash,
+            phc,
             hash_slot,
             timeout: MONITOR_AUTH_TIMEOUT,
             fail_delay: MONITOR_AUTH_FAIL_DELAY,
@@ -84,9 +84,8 @@ impl MonitorAuth {
         phrase: &str,
         hash_slot: Arc<tokio::sync::Mutex<()>>,
     ) -> Result<MonitorAuth, String> {
-        let salt = users::new_salt();
-        let hash = users::hash_phrase(&salt, phrase).map_err(|e| e.to_string())?;
-        Ok(MonitorAuth::new(salt, hash, hash_slot))
+        let phc = users::hash_phrase(phrase).map_err(|e| e.to_string())?;
+        Ok(MonitorAuth::new(phc, hash_slot))
     }
 
     /// True if `phrase` matches the stored hash. The monitor runs on plain
@@ -94,7 +93,7 @@ impl MonitorAuth {
     /// stored hash) is logged and fails closed.
     pub fn verify(&self, phrase: &str) -> bool {
         let _slot = self.hash_slot.blocking_lock();
-        match users::verify_phrase(&self.salt, phrase, &self.hash) {
+        match users::verify_phrase(phrase, &self.phc) {
             Ok(ok) => ok,
             Err(e) => {
                 VERIFY_FAILED.log(&format!(
@@ -123,18 +122,17 @@ impl MonitorAuth {
 impl std::fmt::Debug for MonitorAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MonitorAuth")
-            .field("salt", &"<redacted>")
-            .field("hash", &"<redacted>")
+            .field("phc", &"<redacted>")
             .field("timeout", &self.timeout)
             .field("fail_delay", &self.fail_delay)
             .finish_non_exhaustive()
     }
 }
 
-/// Hash `phrase` and atomically write the monitor's
-/// `argon2id:salt:hash` file (0600) with a rename onto `path`.
+/// Hash `phrase` and atomically write the monitor's PHC file (0600)
+/// with a rename onto `path`.
 pub fn write_passphrase_file(path: &Path, phrase: &str) -> Result<(), String> {
-    crate::passphrase_file::write(path, phrase, "monitor")
+    crate::passphrase_file::write_monitor_file(path, phrase, "monitor")
 }
 
 #[cfg(test)]
@@ -169,15 +167,16 @@ mod tests {
         );
     }
 
+    /// A syntactically valid PHC string; the salt and hash bytes are
+    /// placeholders — load does not verify them against any phrase.
+    const PHC: &str = "$argon2id$v=19$m=12288,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
     #[test]
     fn load_parses_good_file() {
         let dir = temp_dir();
-        let salt = "a".repeat(32);
-        let hash = "b".repeat(64);
-        let path = file_with(&dir, &format!("argon2id:{salt}:{hash}\n"));
+        let path = file_with(&dir, &format!("{PHC}\n"));
         let auth = MonitorAuth::load(&path, slot()).unwrap().unwrap();
-        assert_eq!(auth.salt, salt);
-        assert_eq!(auth.hash, hash);
+        assert_eq!(auth.phc, PHC);
         assert_eq!(auth.timeout, Duration::from_secs(15));
         assert_eq!(auth.fail_delay, Duration::from_secs(1));
         assert_eq!(auth.max_failures, MONITOR_AUTH_MAX_FAILURES);
@@ -185,24 +184,22 @@ mod tests {
 
     #[test]
     fn load_rejects_malformed() {
-        let salt = "a".repeat(32);
-        let hash = "b".repeat(64);
         for (text, needle) in [
-            (format!("sha256:{salt}:{hash}\n"), "prefix"),
-            ("argon2id:aabb\n".into(), "expected argon2id"),
-            ("argon2id:a:b:c:d\n".into(), "expected argon2id"),
+            // Not an argon2id PHC string at all.
+            ("sha256:aaaa:bbbb\n".into(), "valid argon2id PHC"),
+            ("argon2id:aabb\n".into(), "valid argon2id PHC"),
+            (format!("{PHC}\nextra\n"), "single line"),
+            // Missing the hash field.
             (
-                format!("argon2id:{salt}:{hash}:extra\n"),
-                "expected argon2id",
+                "$argon2id$v=19$m=12288,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA\n".into(),
+                "valid argon2id PHC",
             ),
-            // Short salt, short/long hash, uppercase hex, non-hex.
-            (format!("argon2id:aabb:{hash}\n"), "hex"),
-            (format!("argon2id:{salt}:0011\n"), "hex"),
-            (format!("argon2id:{salt}:{hash}00\n"), "hex"),
-            (format!("argon2id:{}:{hash}\n", "A".repeat(32)), "hex"),
-            (format!("argon2id:{salt}:{}\n", "B".repeat(64)), "hex"),
-            (format!("argon2id:{}:{hash}\n", "z".repeat(32)), "hex"),
-            ("argon2id::0011\n".into(), "hex"),
+            // Cost parameters outside the sanity bounds.
+            (PHC.replace("m=12288", "m=2097152"), "valid argon2id PHC"),
+            (PHC.replace("t=3", "t=32"), "valid argon2id PHC"),
+            (PHC.replace("p=1", "p=9"), "valid argon2id PHC"),
+            // The wrong algorithm.
+            (PHC.replace("argon2id", "argon2i"), "valid argon2id PHC"),
             ("".into(), "empty"),
             ("\n".into(), "empty"),
         ] {
@@ -232,7 +229,10 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let auth = MonitorAuth::load(&path, slot()).unwrap().unwrap();
         assert!(auth.verify(PHRASE));
-        assert!(text.starts_with("argon2id:"), "{text}");
+        assert!(
+            text.starts_with("$argon2id$v=19$m=12288,t=3,p=1$"),
+            "{text}"
+        );
     }
 
     #[test]

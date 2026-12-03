@@ -4,16 +4,24 @@
 
 //! Monitor connections: the accept loop, per-client threads, the
 //! pass-phrase step with its failure budget, and the event stream.
+//!
+//! Thread lifecycle: the accept thread and every client thread are owned
+//! by the [`Monitor`] returned from [`spawn_monitor`]. The listener is
+//! nonblocking so the accept loop can poll its shutdown flag; client
+//! threads check the same flag in their read and event waits, so every
+//! thread exits within a second or two of it being set. Finished client
+//! threads are reaped (joined) as the accept loop runs, and
+//! [`Monitor::shutdown`] joins everything that is left.
 
 use std::io::{self, ErrorKind, Write};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::monitor_auth::{MONITOR_AUTH_FAILURE_WINDOW, MonitorAuth};
 use crate::rate_limit::GlobalReserve;
-use crate::util::{LogThrottle, log_err, rfc3339};
+use crate::util::{LockExt, LogThrottle, log_err, rfc3339};
 
 use super::daily::RETAINED_DAYS;
 use super::queue::MAX_BATCH;
@@ -23,6 +31,11 @@ const IDLE_CHECK: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_WAIT: Duration = Duration::from_millis(100);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the accept loop sleeps between polls of its shutdown flag.
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
+/// Longest a single auth read may block, so a shutting-down monitor does
+/// not wait the whole auth timeout to join the client thread.
+const AUTH_READ_BLOCK: Duration = Duration::from_millis(500);
 const BUSY_MESSAGE: &[u8] = b"{\"error\":\"another monitor is already connected\"}\n";
 const AUTH_REQUIRED_MESSAGE: &[u8] = b"{\"kind\":\"auth_required\"}\n";
 const AUTH_FAILED_MESSAGE: &[u8] = b"{\"error\":\"authentication failed\"}\n";
@@ -35,83 +48,267 @@ const MONITOR_MAX_AUTH_LINE: usize = 1024;
 static ACCEPT_LOG: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 static AUTH_FAIL_LOG: LogThrottle = LogThrottle::new(Duration::from_secs(10));
 static SPAWN_FAILED: LogThrottle = LogThrottle::new(Duration::from_secs(60));
+static CLIENT_PANICKED: LogThrottle = LogThrottle::new(Duration::from_secs(60));
+
+/// Shared lifecycle state of a running monitor.
+struct Shared {
+    /// Set to ask every monitor thread to wind down.
+    shutdown: AtomicBool,
+    /// Set by the accept thread on any exit, including panic.
+    accept_done: AtomicBool,
+    /// The error that killed the accept loop, if it died on its own.
+    fatal: Mutex<Option<String>>,
+    /// Live client threads; finished ones are reaped by the accept loop.
+    clients: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+/// The threads of a running monitor. Shutdown is explicit:
+/// [`Monitor::shutdown`] signals and joins every thread; dropping the
+/// `Monitor` only signals, so the threads wind down on their own within
+/// a second or two but keep running detached until then.
+pub struct Monitor {
+    shared: Arc<Shared>,
+    accept: Option<thread::JoinHandle<()>>,
+}
+
+impl Monitor {
+    /// A cloneable liveness view, for reacting to monitor failure while
+    /// it runs (e.g. triggering shutdown of the rest of the process).
+    pub fn health(&self) -> MonitorHealth {
+        MonitorHealth {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// The error that killed the accept loop, if it died unexpectedly.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.shared.fatal.lock_or_recover().clone()
+    }
+
+    /// Whether the accept thread has exited — normally only after a
+    /// shutdown signal, so `true` while running means failure or panic.
+    pub fn is_finished(&self) -> bool {
+        self.shared.accept_done.load(Ordering::SeqCst)
+    }
+
+    fn signal(&self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    /// Signal shutdown and join the accept thread — which joins every
+    /// client thread before exiting. Client threads poll the flag in
+    /// their waits, so this returns within a few seconds even with a
+    /// connected monitor.
+    pub fn shutdown(mut self) {
+        self.signal();
+        if let Some(h) = self.accept.take()
+            && h.join().is_err()
+        {
+            log_err("web-safe-block: monitor accept thread panicked");
+        }
+    }
+}
+
+impl Drop for Monitor {
+    /// Signaling only: joining here could block a drop for seconds.
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+/// A cloneable liveness view of a running monitor.
+#[derive(Clone)]
+pub struct MonitorHealth {
+    shared: Arc<Shared>,
+}
+
+impl MonitorHealth {
+    /// Whether the accept thread has exited for any reason.
+    pub fn is_finished(&self) -> bool {
+        self.shared.accept_done.load(Ordering::SeqCst)
+    }
+
+    /// The error that killed the accept loop, if it died unexpectedly.
+    pub fn fatal_error(&self) -> Option<String> {
+        self.shared.fatal.lock_or_recover().clone()
+    }
+}
 
 /// Run the monitor on its own OS thread. Each accepted client is served on a
 /// further thread so a second client can be turned away immediately. With
 /// `auth` configured, a client must send the pass phrase before it may see
 /// any events (see [`MonitorAuth`]); at most [`MONITOR_MAX_PENDING_AUTH`]
-/// connections may sit in the auth step at once.
+/// connections may sit in the auth step at once. See [`Monitor`] for the
+/// thread lifecycle contract.
 pub fn spawn_monitor(
     listener: MonitorListener,
     events: Arc<EventQueue>,
     auth: Option<Arc<MonitorAuth>>,
-) -> io::Result<thread::JoinHandle<()>> {
-    thread::Builder::new()
+) -> io::Result<Monitor> {
+    let shared = Arc::new(Shared {
+        shutdown: AtomicBool::new(false),
+        accept_done: AtomicBool::new(false),
+        fatal: Mutex::new(None),
+        clients: Mutex::new(Vec::new()),
+    });
+    let thread_shared = shared.clone();
+    let accept = thread::Builder::new()
         .name("wsb-monitor".into())
-        .spawn(move || {
-            let pending_auth = Arc::new(AtomicUsize::new(0));
-            loop {
-                let mut stream = match listener.accept() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        ACCEPT_LOG.log(&format!("web-safe-block: monitor accept failed: {e}"));
-                        // accept() can fail fast (e.g. fd exhaustion); don't spin.
-                        thread::sleep(Duration::from_millis(100));
-                        continue;
-                    }
-                };
-                if let Some(auth) = auth.clone() {
-                    if pending_auth.load(Ordering::SeqCst) >= MONITOR_MAX_PENDING_AUTH {
-                        // Nonblocking, like the busy write below.
-                        let _ = stream.set_nonblocking(true);
-                        let _ = stream.write_all(TOO_MANY_PENDING_MESSAGE);
-                        continue;
-                    }
-                    pending_auth.fetch_add(1, Ordering::SeqCst);
-                    let conn_events = events.clone();
-                    let pending = pending_auth.clone();
-                    let spawned = thread::Builder::new()
-                        .name("wsb-monitor-conn".into())
-                        .spawn(move || {
-                            serve_authenticated(stream, auth, &conn_events, &pending);
-                        });
-                    if let Err(e) = spawned {
-                        SPAWN_FAILED.log(&format!(
-                            "web-safe-block: monitor connection thread spawn failed: {e}"
-                        ));
-                        pending_auth.fetch_sub(1, Ordering::SeqCst);
-                    }
-                    continue;
+        .spawn(move || accept_loop(listener, events, auth, thread_shared))?;
+    Ok(Monitor {
+        shared,
+        accept: Some(accept),
+    })
+}
+
+/// Permanent accept failures: the listener fd is gone or invalid, so
+/// retrying can never succeed.
+fn is_fatal_accept_error(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EBADF) | Some(libc::ENOTSOCK) | Some(libc::EINVAL)
+    )
+}
+
+/// Join finished client threads, logging panics, and drop their handles.
+fn reap_clients(shared: &Shared) {
+    let mut clients = shared.clients.lock_or_recover();
+    let mut i = 0;
+    while i < clients.len() {
+        if clients[i].is_finished() {
+            let h = clients.swap_remove(i);
+            if h.join().is_err() {
+                CLIENT_PANICKED.log("web-safe-block: monitor connection thread panicked");
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn accept_loop(
+    listener: MonitorListener,
+    events: Arc<EventQueue>,
+    auth: Option<Arc<MonitorAuth>>,
+    shared: Arc<Shared>,
+) {
+    // Mark the thread as exited on any path out, including a panic.
+    struct DoneGuard<'a>(&'a AtomicBool);
+    impl Drop for DoneGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let _done = DoneGuard(&shared.accept_done);
+
+    if let Err(e) = listener.set_nonblocking(true) {
+        *shared.fatal.lock_or_recover() =
+            Some(format!("cannot make monitor listener nonblocking: {e}"));
+        return;
+    }
+    let pending_auth = Arc::new(AtomicUsize::new(0));
+    loop {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        reap_clients(&shared);
+        let mut stream = match listener.accept() {
+            Ok(s) => s,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_POLL);
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if is_fatal_accept_error(&e) {
+                    log_err(&format!(
+                        "web-safe-block: monitor accept failed fatally: {e}"
+                    ));
+                    *shared.fatal.lock_or_recover() = Some(e.to_string());
+                    break;
                 }
-                if !events.try_connect() {
-                    // Nonblocking: a stalled client must not hold the
-                    // accept loop (and its slot decision) hostage.
-                    let _ = stream.set_nonblocking(true);
-                    let _ = stream.write_all(BUSY_MESSAGE);
-                    continue;
-                }
-                let conn_events = events.clone();
-                let spawned = thread::Builder::new()
-                    .name("wsb-monitor-conn".into())
-                    .spawn(move || {
-                        // A panic must still free the monitor slot.
-                        struct Guard<'a>(&'a EventQueue);
-                        impl Drop for Guard<'_> {
-                            fn drop(&mut self) {
-                                self.0.disconnect();
-                            }
-                        }
-                        let _guard = Guard(&conn_events);
-                        let _ = serve_monitor(stream, &conn_events);
-                    });
-                if let Err(e) = spawned {
+                ACCEPT_LOG.log(&format!("web-safe-block: monitor accept failed: {e}"));
+                // accept() can fail fast (e.g. fd exhaustion); don't spin.
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        // Accepted sockets do not inherit the listener's nonblocking mode;
+        // make the blocking mode explicit.
+        let _ = stream.set_nonblocking(false);
+        if let Some(auth) = auth.clone() {
+            if pending_auth.load(Ordering::SeqCst) >= MONITOR_MAX_PENDING_AUTH {
+                // Nonblocking, like the busy write below.
+                let _ = stream.set_nonblocking(true);
+                let _ = stream.write_all(TOO_MANY_PENDING_MESSAGE);
+                continue;
+            }
+            pending_auth.fetch_add(1, Ordering::SeqCst);
+            let conn_events = events.clone();
+            let pending = pending_auth.clone();
+            let conn_shared = shared.clone();
+            let spawned = thread::Builder::new()
+                .name("wsb-monitor-conn".into())
+                .spawn(move || {
+                    serve_authenticated(stream, auth, &conn_events, &pending, &conn_shared)
+                });
+            match spawned {
+                Ok(h) => shared.clients.lock_or_recover().push(h),
+                Err(e) => {
                     SPAWN_FAILED.log(&format!(
                         "web-safe-block: monitor connection thread spawn failed: {e}"
                     ));
-                    events.disconnect();
+                    pending_auth.fetch_sub(1, Ordering::SeqCst);
                 }
             }
-        })
+            continue;
+        }
+        if !events.try_connect() {
+            // Nonblocking: a stalled client must not hold the
+            // accept loop (and its slot decision) hostage.
+            let _ = stream.set_nonblocking(true);
+            let _ = stream.write_all(BUSY_MESSAGE);
+            continue;
+        }
+        let conn_events = events.clone();
+        let conn_shared = shared.clone();
+        let spawned = thread::Builder::new()
+            .name("wsb-monitor-conn".into())
+            .spawn(move || {
+                // A panic must still free the monitor slot.
+                struct Guard<'a>(&'a EventQueue);
+                impl Drop for Guard<'_> {
+                    fn drop(&mut self) {
+                        self.0.disconnect();
+                    }
+                }
+                let _guard = Guard(&conn_events);
+                let _ = serve_monitor(stream, &conn_events, &conn_shared);
+            });
+        match spawned {
+            Ok(h) => shared.clients.lock_or_recover().push(h),
+            Err(e) => {
+                SPAWN_FAILED.log(&format!(
+                    "web-safe-block: monitor connection thread spawn failed: {e}"
+                ));
+                events.disconnect();
+            }
+        }
+    }
+    // Shutdown or fatal: ask the client threads to finish and join them
+    // all. They poll the flag in their waits, so this is seconds at most.
+    shared.shutdown.store(true, Ordering::SeqCst);
+    loop {
+        let h = shared.clients.lock_or_recover().pop();
+        match h {
+            Some(h) => {
+                if h.join().is_err() {
+                    CLIENT_PANICKED.log("web-safe-block: monitor connection thread panicked");
+                }
+            }
+            None => break,
+        }
+    }
 }
 
 /// The pass-phrase step, then the single-slot check and the event stream.
@@ -122,6 +319,7 @@ fn serve_authenticated(
     auth: Arc<MonitorAuth>,
     events: &EventQueue,
     pending: &AtomicUsize,
+    shared: &Shared,
 ) {
     struct PendingGuard<'a>(&'a AtomicUsize);
     impl Drop for PendingGuard<'_> {
@@ -130,7 +328,7 @@ fn serve_authenticated(
         }
     }
     let pending_guard = PendingGuard(pending);
-    if !authenticate(&mut *stream, &auth, events).unwrap_or(false) {
+    if !authenticate(&mut *stream, &auth, events, shared).unwrap_or(false) {
         return;
     }
     drop(pending_guard);
@@ -147,7 +345,7 @@ fn serve_authenticated(
         }
     }
     let _guard = Guard(events);
-    let _ = serve_monitor(stream, events);
+    let _ = serve_monitor(stream, events, shared);
 }
 
 /// The throttle reply when the failure budget is spent.
@@ -158,17 +356,25 @@ const TOO_MANY_LOGINS_MESSAGE: &[u8] =
 /// excluded) before `deadline`, using blocking reads with per-read
 /// timeouts. Buffers at most MONITOR_MAX_AUTH_LINE+1 bytes; on `\n` a
 /// trailing `\r` is stripped and a line longer than the cap fails. None on
-/// timeout, EOF, over-length, or any read error.
+/// timeout, EOF, over-length, shutdown, or any read error.
 fn read_auth_line(
     stream: &mut dyn MonitorStream,
     deadline: Instant,
+    shutdown: &AtomicBool,
 ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     let mut line = zeroize::Zeroizing::new(Vec::with_capacity(MONITOR_MAX_AUTH_LINE + 1));
     // Setting a timeout is a per-read syscall; only refresh it once per
     // ~100ms of elapsed time, accepting that much overshoot past `deadline`.
+    // The timeout is capped at AUTH_READ_BLOCK so a shutdown does not wait
+    // the whole auth deadline for one blocked read.
     let mut timeout_set_for: Option<Duration> = None;
     loop {
-        let remain = deadline.saturating_duration_since(Instant::now());
+        if shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        let remain = deadline
+            .saturating_duration_since(Instant::now())
+            .min(AUTH_READ_BLOCK);
         if remain.is_zero() {
             return None;
         }
@@ -198,6 +404,14 @@ fn read_auth_line(
                 line.push(byte[0]);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            // A capped read timeout is not the deadline: keep waiting.
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                timeout_set_for = None;
+                continue;
+            }
             Err(_) => return None,
         }
     }
@@ -230,12 +444,17 @@ fn authenticate(
     stream: &mut dyn MonitorStream,
     auth: &MonitorAuth,
     events: &EventQueue,
+    shared: &Shared,
 ) -> io::Result<bool> {
     stream.set_write_timeout(Some(auth.timeout))?;
     stream.write_all(AUTH_REQUIRED_MESSAGE)?;
     // Blocking reads with a per-read deadline; the stream is switched to
     // the nonblocking read_eof handling only after this step.
-    let line = read_auth_line(stream, Instant::now() + auth.timeout);
+    let line = read_auth_line(stream, Instant::now() + auth.timeout, &shared.shutdown);
+    // Shutting down is not a failed login: skip the budget and the delay.
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
     let phrase = line.as_deref().and_then(|b| std::str::from_utf8(b).ok());
     let reserved = match auth.reserve_failure() {
         GlobalReserve::Reserved(t) => t,
@@ -265,7 +484,11 @@ fn authenticate(
     refuse(stream, auth, events, AUTH_FAILED_MESSAGE)
 }
 
-fn serve_monitor(mut stream: Box<dyn MonitorStream>, events: &EventQueue) -> io::Result<()> {
+fn serve_monitor(
+    mut stream: Box<dyn MonitorStream>,
+    events: &EventQueue,
+    shared: &Shared,
+) -> io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     // The daily counters go first, before any queued events.
     let mut out = String::new();
@@ -281,7 +504,7 @@ fn serve_monitor(mut stream: Box<dyn MonitorStream>, events: &EventQueue) -> io:
     let mut half_closed = false;
     // First probe happens at the first idle check after EOF is seen.
     let mut next_probe: Option<Instant> = None;
-    loop {
+    while !shared.shutdown.load(Ordering::SeqCst) {
         let (batch, dropped) = events.pending(IDLE_CHECK);
         let mut out = String::new();
         // UTC midnight passed: send each finished day's final counts.
@@ -326,6 +549,7 @@ fn serve_monitor(mut stream: Box<dyn MonitorStream>, events: &EventQueue) -> io:
         half_closed |= read_eof(&mut *stream)?;
         events.ack(batch.last().map(|e| e.seq), dropped);
     }
+    Ok(())
 }
 
 /// Send a heartbeat line. A client that has fully closed answers with a reset,
@@ -409,7 +633,7 @@ mod tests {
         q.push(ev("/wp-admin"));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        spawn_monitor(MonitorListener::Tcp(listener), q.clone(), None).unwrap();
+        let _monitor = spawn_monitor(MonitorListener::Tcp(listener), q.clone(), None).unwrap();
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut r = BufReader::new(s);
@@ -460,7 +684,7 @@ mod tests {
         q.push(e);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        spawn_monitor(MonitorListener::Tcp(listener), q.clone(), None).unwrap();
+        let _monitor = spawn_monitor(MonitorListener::Tcp(listener), q.clone(), None).unwrap();
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut r = BufReader::new(s);
@@ -490,16 +714,22 @@ mod tests {
     const PHRASE: &str = "correct horse battery 42!";
 
     /// A monitor with pass phrase auth (short timeouts for tests);
-    /// returns (addr, queue).
-    fn auth_monitor(q: Arc<EventQueue>, timeout: Duration, fail_delay: Duration) -> SocketAddr {
+    /// returns (addr, monitor) — the monitor must stay bound or dropping
+    /// it signals the threads to stop.
+    fn auth_monitor(
+        q: Arc<EventQueue>,
+        timeout: Duration,
+        fail_delay: Duration,
+    ) -> (SocketAddr, Monitor) {
         let mut auth =
             MonitorAuth::from_phrase(PHRASE, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
         auth.timeout = timeout;
         auth.fail_delay = fail_delay;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        spawn_monitor(MonitorListener::Tcp(listener), q, Some(Arc::new(auth))).unwrap();
-        addr
+        let monitor =
+            spawn_monitor(MonitorListener::Tcp(listener), q, Some(Arc::new(auth))).unwrap();
+        (addr, monitor)
     }
 
     /// A monitor client: first reads the `auth_required` line, then sends
@@ -534,7 +764,7 @@ mod tests {
     #[test]
     fn silent_client_gets_only_auth_required() {
         let q = Arc::new(EventQueue::new(10));
-        let addr = auth_monitor(
+        let (addr, _monitor) = auth_monitor(
             q.clone(),
             Duration::from_millis(300),
             Duration::from_millis(50),
@@ -557,7 +787,8 @@ mod tests {
     #[test]
     fn wrong_phrase_is_counted_and_closed() {
         let q = Arc::new(EventQueue::new(10));
-        let addr = auth_monitor(q.clone(), Duration::from_secs(5), Duration::from_millis(50));
+        let (addr, _monitor) =
+            auth_monitor(q.clone(), Duration::from_secs(5), Duration::from_millis(50));
         let (_s, mut r) = auth_client(addr, Some("not the phrase 123?"));
         let v = next_line(&mut r).unwrap();
         assert!(
@@ -579,7 +810,8 @@ mod tests {
     fn right_phrase_gets_daily_then_events() {
         let q = Arc::new(EventQueue::new(10));
         q.push(ev("/x"));
-        let addr = auth_monitor(q.clone(), Duration::from_secs(5), Duration::from_millis(50));
+        let (addr, _monitor) =
+            auth_monitor(q.clone(), Duration::from_secs(5), Duration::from_millis(50));
         let (_s, mut r) = auth_client(addr, Some(PHRASE));
         assert_eq!(next_line(&mut r).unwrap()["kind"], "daily_counts");
         assert_eq!(next_line(&mut r).unwrap()["kind"], "login_page");
@@ -589,7 +821,7 @@ mod tests {
     #[test]
     fn pending_client_does_not_hold_the_slot() {
         let q = Arc::new(EventQueue::new(10));
-        let addr = auth_monitor(
+        let (addr, _monitor) = auth_monitor(
             q.clone(),
             Duration::from_secs(30),
             Duration::from_millis(50),
@@ -606,7 +838,7 @@ mod tests {
     #[test]
     fn too_many_pending_connections_rejected() {
         let q = Arc::new(EventQueue::new(10));
-        let addr = auth_monitor(
+        let (addr, _monitor) = auth_monitor(
             q.clone(),
             Duration::from_secs(30),
             Duration::from_millis(50),
@@ -659,7 +891,12 @@ mod tests {
 
     fn auth_line(data: &[u8]) -> Option<Vec<u8>> {
         let mut s = FakeStream(std::io::Cursor::new(data.to_vec()));
-        read_auth_line(&mut s, Instant::now() + Duration::from_secs(5)).map(|l| l.to_vec())
+        read_auth_line(
+            &mut s,
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        )
+        .map(|l| l.to_vec())
     }
 
     /// The line cap is MONITOR_MAX_AUTH_LINE bytes excluding the
@@ -684,7 +921,7 @@ mod tests {
         assert_eq!(auth_line(&bad).unwrap(), [0xff; 10]);
         // Past-deadline start fails.
         let mut s = FakeStream(std::io::Cursor::new(b"x\n".to_vec()));
-        assert!(read_auth_line(&mut s, Instant::now()).is_none());
+        assert!(read_auth_line(&mut s, Instant::now(), &AtomicBool::new(false)).is_none());
     }
 
     /// A second client that passes the pass-phrase step is still refused
@@ -692,7 +929,8 @@ mod tests {
     #[test]
     fn second_auth_monitor_gets_busy() {
         let q = Arc::new(EventQueue::new(10));
-        let addr = auth_monitor(q.clone(), Duration::from_secs(30), Duration::from_millis(1));
+        let (addr, _monitor) =
+            auth_monitor(q.clone(), Duration::from_secs(30), Duration::from_millis(1));
         let (_s1, mut r1) = auth_client(addr, Some(PHRASE));
         assert_eq!(next_line(&mut r1).unwrap()["kind"], "daily_counts");
         let (_s2, mut r2) = auth_client(addr, Some(PHRASE));
@@ -709,7 +947,8 @@ mod tests {
     #[test]
     fn non_utf8_phrase_fails_and_counts() {
         let q = Arc::new(EventQueue::new(10));
-        let addr = auth_monitor(q.clone(), Duration::from_secs(5), Duration::from_millis(10));
+        let (addr, _monitor) =
+            auth_monitor(q.clone(), Duration::from_secs(5), Duration::from_millis(10));
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut r = std::io::BufReader::new(s.try_clone().unwrap());
@@ -740,7 +979,8 @@ mod tests {
         let slot = auth.hash_slot.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        spawn_monitor(MonitorListener::Tcp(listener), q, Some(Arc::new(auth))).unwrap();
+        let _monitor =
+            spawn_monitor(MonitorListener::Tcp(listener), q, Some(Arc::new(auth))).unwrap();
         for _ in 0..2 {
             let (_s, mut r) = auth_client(addr, Some("not the phrase 123?"));
             let v = next_line(&mut r).unwrap();
@@ -764,5 +1004,81 @@ mod tests {
                 .contains("too many failed monitor logins"),
             "{v}"
         );
+    }
+
+    // ---- lifecycle ----
+
+    /// shutdown() stops and joins the accept and client threads even with
+    /// a connected monitor, within seconds.
+    #[test]
+    fn shutdown_joins_all_threads() {
+        let q = Arc::new(EventQueue::new(10));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let monitor = spawn_monitor(MonitorListener::Tcp(listener), q, None).unwrap();
+        // A connected, streaming client and a never-answer pending one.
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r = std::io::BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"] == "daily_counts"
+        );
+        let start = Instant::now();
+        monitor.shutdown();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "shutdown took {:?}",
+            start.elapsed()
+        );
+        // The client thread was joined: the connection is closed.
+        line.clear();
+        assert_eq!(r.read_line(&mut line).unwrap(), 0);
+    }
+
+    /// Dropping the Monitor signals the threads; an explicit shutdown
+    /// afterwards is not possible, but the accept thread still exits.
+    #[test]
+    fn drop_signals_shutdown() {
+        let q = Arc::new(EventQueue::new(10));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let monitor = spawn_monitor(MonitorListener::Tcp(listener), q, None).unwrap();
+        let health = monitor.health();
+        assert!(!health.is_finished());
+        assert!(!TcpStream::connect(addr).is_err());
+        drop(monitor);
+        for _ in 0..100 {
+            if health.is_finished() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("accept thread still running 2s after drop");
+    }
+
+    /// A finished client thread is reaped by the accept loop rather than
+    /// accumulating until process exit.
+    #[test]
+    fn finished_clients_are_reaped() {
+        let q = Arc::new(EventQueue::new(10));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let monitor = spawn_monitor(MonitorListener::Tcp(listener), q, None).unwrap();
+        // Connect and close several clients; their threads finish and are
+        // reaped while the accept loop keeps running.
+        for _ in 0..5 {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut r = std::io::BufReader::new(s);
+            let mut line = String::new();
+            // Each one is turned away or served then closed; either way
+            // the thread finishes quickly once the stream drops.
+            let _ = r.read_line(&mut line);
+        }
+        // No assertion on internals — the regression is that this neither
+        // deadlocks nor panics, and shutdown still joins cleanly.
+        monitor.shutdown();
     }
 }

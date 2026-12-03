@@ -2,8 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! The shared `argon2id:<salt-hex>:<hash-hex>` pass-phrase file format:
-//! atomically written owner-only, strictly parsed on load.
+//! Credential-file machinery: atomically written owner-only files whose
+//! directory entries are synced for crash durability, plus the monitor
+//! pass-phrase format — one standard Argon2 PHC string on a single line,
+//! strictly validated on load. (The edge secret file has its own fast
+//! format; see `edge_auth`.)
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -11,42 +14,27 @@ use std::path::Path;
 
 use crate::users;
 
-pub(crate) const PREFIX: &str = "argon2id";
-
-/// Parse `argon2id:<salt-hex>:<hash-hex>` (one line) into (salt, hash).
-pub(crate) fn parse(text: &str) -> Result<(String, String), String> {
-    let line = text.trim_end_matches(['\r', '\n']);
-    if line.is_empty() {
-        return Err("file is empty".into());
+/// The directory a file is created or renamed in: `path`'s parent, or
+/// `.` when it has none — including a bare file name, whose parent is
+/// the empty path.
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
-    let fields: Vec<&str> = line.split(':').collect();
-    if fields.len() != 3 {
-        return Err(format!("expected {PREFIX}:<salt-hex>:<hash-hex>"));
-    }
-    if fields[0] != PREFIX {
-        return Err(format!("expected prefix {PREFIX:?}, got {:?}", fields[0]));
-    }
-    // new_salt emits 32 lowercase hex chars, the hash 64; anything else
-    // (truncated, uppercase) is a malformed file, not a weird hash.
-    let hex = |s: &str, n: usize| {
-        s.len() == n
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
-    if !hex(fields[1], 32) || !hex(fields[2], 64) {
-        return Err("expected a 32-char hex salt and a 64-char hex hash".into());
-    }
-    Ok((fields[1].to_string(), fields[2].to_string()))
 }
 
-/// Hash `phrase` and atomically write the `argon2id:salt:hash` file:
-/// a 0600 temp file in the same directory, then a rename onto `path`.
-/// `label` is the pass phrase's name in errors ("monitor", "edge").
-pub(crate) fn write(path: &Path, phrase: &str, label: &str) -> Result<(), String> {
-    let problem = users::phrase_strength_problem(phrase, users::MIN_MONITOR_EDGE_PHRASE_CHARS);
-    if let Some(p) = problem {
-        return Err(format!("{label} pass phrase {p}"));
-    }
+/// fsync a directory so a file creation or rename in it is crash-durable.
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
+    std::fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("cannot sync directory {}: {e}", dir.display()))
+}
+
+/// Atomically write `contents` to `path` as an owner-only (0600) file:
+/// a temp file in the same directory, synced, renamed onto `path`, and
+/// the directory entry synced so the rename itself survives a crash.
+pub(crate) fn write_private_atomic(path: &Path, contents: &str) -> Result<(), String> {
     // rename(2) replaces a symlink at the destination rather than
     // following it, so this is not a write-through hazard — but a dangling
     // symlink here is almost certainly a misconfiguration; refuse rather
@@ -57,10 +45,7 @@ pub(crate) fn write(path: &Path, phrase: &str, label: &str) -> Result<(), String
             path.display()
         ));
     }
-    let salt = users::new_salt();
-    let hash = users::hash_phrase(&salt, phrase).map_err(|e| e.to_string())?;
-    let line = format!("{PREFIX}:{salt}:{hash}\n");
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let dir = parent_dir(path);
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -80,15 +65,52 @@ pub(crate) fn write(path: &Path, phrase: &str, label: &str) -> Result<(), String
         Err(e) => Err(format!("cannot create {}: {e}", tmp.display())),
         // The temp file exists now; clean it up on any later failure.
         Ok(mut f) => (|| {
-            f.write_all(line.as_bytes())
+            f.write_all(contents.as_bytes())
                 .and_then(|()| f.sync_all())
                 .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
             drop(f);
             std::fs::rename(&tmp, path)
-                .map_err(|e| format!("cannot replace {}: {e}", path.display()))
+                .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+            // The rename is atomic, but the directory entry itself only
+            // survives a crash once the directory is synced.
+            sync_dir(dir)
         })()
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         }),
     }
+}
+
+/// The one content line of a credential file: no leading/trailing blank
+/// lines, nothing after the first line terminator.
+pub(crate) fn single_line(text: &str) -> Result<&str, String> {
+    let line = text.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return Err("file is empty".into());
+    }
+    if line.contains(['\r', '\n']) {
+        return Err("expected a single line".into());
+    }
+    Ok(line)
+}
+
+/// Parse the monitor pass-phrase file: one standard Argon2id PHC string.
+/// Strictly validated, including the sanity bounds on its cost parameters,
+/// so a malformed file fails closed rather than at first use.
+pub(crate) fn parse_phc(text: &str) -> Result<String, String> {
+    let line = single_line(text)?;
+    users::checked_phc(line).map_err(|e| format!("expected a valid argon2id PHC string: {e}"))?;
+    Ok(line.to_string())
+}
+
+/// Check the pass phrase's strength, hash it as a PHC string, and write
+/// the monitor file atomically. `label` is the pass phrase's name in
+/// errors ("monitor").
+pub(crate) fn write_monitor_file(path: &Path, phrase: &str, label: &str) -> Result<(), String> {
+    let problem = users::phrase_strength_problem(phrase, users::MIN_MONITOR_PHRASE_CHARS);
+    if let Some(p) = problem {
+        return Err(format!("{label} pass phrase {p}"));
+    }
+    let phc = users::hash_phrase(phrase).map_err(|e| e.to_string())?;
+    write_private_atomic(path, &format!("{phc}\n"))
 }

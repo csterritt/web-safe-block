@@ -120,9 +120,9 @@ pub struct Config {
     /// Resource bounds for in-memory state and upstream requests.
     pub limits: Limits,
     /// Serializes Argon2 hashing so at most one ~12 MiB run happens at a
-    /// time; shared by logins and the monitor/edge pass phrase checks.
+    /// time; shared by logins and the monitor pass phrase check.
     pub hash_slot: Arc<tokio::sync::Mutex<()>>,
-    /// Lazily checked edge pass phrase. When its file exists, requests must
+    /// Lazily checked edge secret. When its file exists, requests must
     /// carry a matching `x-wsb-edge-auth` header (else 403) and
     /// `CF-Connecting-IP` is believed regardless of peer address; when it
     /// does not, the loopback-trust rule applies.
@@ -146,7 +146,7 @@ impl Config {
                 max_connections: settings.max_connections,
                 ..Limits::default()
             },
-            edge_auth: EdgeAuth::new(settings.edge_passphrase_path.clone(), hash_slot.clone()),
+            edge_auth: EdgeAuth::new(settings.edge_secret_path.clone()),
             hash_slot,
         }
     }
@@ -231,51 +231,5 @@ impl AppState {
             login_waiters: Arc::new(tokio::sync::Semaphore::new(max_login_waiters)),
             root_page,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// (TempDir, store): the dir must outlive the UserStore.
-    fn store() -> (crate::test_support::TempDir, UserStore) {
-        let dir = crate::test_support::TempDir::new("state-test");
-        let path = dir.join(crate::users::DB_FILE);
-        let conn = crate::users::open_for_add(&path).unwrap();
-        crate::users::add_users(
-            &conn,
-            "alice Correct-Horse-Battery-42\n".as_bytes(),
-            &mut Vec::new(),
-        )
-        .unwrap();
-        drop(conn);
-        (dir, UserStore::open(&path).unwrap())
-    }
-
-    fn settings() -> crate::settings::Settings {
-        crate::settings::Settings {
-            users_db: std::path::PathBuf::from("users.db"),
-            listen_addr: "127.0.0.1:8080".parse().unwrap(),
-            edge_passphrase_path: std::path::PathBuf::from("edge_passphrase"),
-            upstream: "http://127.0.0.1:3000".parse().unwrap(),
-            front_page_message: "m".into(),
-            session_ttl_secs: 60,
-            cookie_secure: true,
-            monitor_addr: "127.0.0.1:8081".parse().unwrap(),
-            monitor_passphrase_path: std::path::PathBuf::from("monitor-passphrase"),
-            monitor_queue_len: 100,
-            max_header_size: 16384,
-            max_buf_size: 16384,
-            max_connections: 100,
-            upstream_max_buf_size: 65536,
-        }
-    }
-
-    #[test]
-    fn config_shares_one_hash_slot_with_edge_auth() {
-        let (_dir, users) = store();
-        let config = Config::new(&settings(), users);
-        assert!(Arc::strong_count(&config.hash_slot) >= 2);
     }
 }

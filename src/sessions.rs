@@ -407,8 +407,7 @@ mod tests {
             fail_delay: Duration::ZERO,
             limits,
             edge_auth: crate::edge_auth::EdgeAuth::new(
-                dir.join(crate::edge_auth::EDGE_PASSPHRASE_FILE),
-                hash_slot.clone(),
+                dir.join(crate::edge_auth::EDGE_SECRET_FILE),
             ),
             hash_slot,
         };

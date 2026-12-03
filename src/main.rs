@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use web_safe_block::monitor::{self, EventQueue, MonitorAddr};
 use web_safe_block::monitor_auth::MonitorAuth;
@@ -19,7 +20,7 @@ commands:
   remove-user NAME        remove NAME from the users database
   list-users              show all user names
   set-monitor-passphrase  read one pass phrase line from stdin and store its hash for the monitor
-  set-edge-passphrase     read one pass phrase line from stdin and store its hash for CDN edge authentication
+  generate-edge-secret    generate a random CDN edge secret, print it once, and store its digest
   monitor                 connect to monitor_addr and stream its JSON event lines to stdout
   serve                   run the proxy and the local monitor port
 
@@ -41,7 +42,7 @@ fn main() -> ExitCode {
         ("remove-user", Some(name)) => with_settings(&config_path, |s| remove_user(s, name)),
         ("list-users", None) => with_settings(&config_path, list_users),
         ("set-monitor-passphrase", None) => with_settings(&config_path, set_monitor_passphrase),
-        ("set-edge-passphrase", None) => with_settings(&config_path, set_edge_passphrase),
+        ("generate-edge-secret", None) => with_settings(&config_path, generate_edge_secret),
         ("monitor", None) => with_settings(&config_path, monitor_client),
         ("serve", None) => with_settings(&config_path, |s| serve(s, &config_path)),
         _ => {
@@ -211,17 +212,22 @@ fn set_monitor_passphrase(settings: Settings) -> ExitCode {
     }
 }
 
-fn set_edge_passphrase(settings: Settings) -> ExitCode {
-    let phrase = match read_stdin_line() {
-        Ok(p) => p,
-        Err(e) => return fail(e),
-    };
-    match web_safe_block::edge_auth::write_passphrase_file(&settings.edge_passphrase_path, &phrase)
-    {
+/// Generate a fresh random edge secret, store its digest, and print the
+/// secret once: the operator copies it into the CDN edge configuration
+/// (Cloudflare Transform Rule) as the X-WSB-Edge-Auth header value. Only
+/// the SHA-256 digest is kept on disk, so the secret cannot be recovered
+/// from the file later — but at 256 bits it does not need protection from
+/// offline guessing the way a human-chosen phrase would.
+fn generate_edge_secret(settings: Settings) -> ExitCode {
+    let secret = web_safe_block::edge_auth::generate_secret();
+    match web_safe_block::edge_auth::write_secret_file(&settings.edge_secret_path, &secret) {
         Ok(()) => {
+            println!("{secret}");
             eprintln!(
-                "web-safe-block: wrote edge pass phrase hash to {}; restart serve to use it",
-                settings.edge_passphrase_path.display()
+                "web-safe-block: wrote edge secret digest to {}; restart serve to use it.\
+                 The secret above is shown once: copy it into your CDN edge configuration\
+                 as the X-WSB-Edge-Auth header value now.",
+                settings.edge_secret_path.display()
             );
             ExitCode::SUCCESS
         }
@@ -319,6 +325,20 @@ fn read_monitor_phrase() -> Result<zeroize::Zeroizing<String>, String> {
     if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
         return Err("cannot read terminal settings".into());
     }
+    // Ctrl-C/SIGTERM terminate the process without running destructors, so
+    // the EchoOff drop guard below is not enough by itself: restore the
+    // original termios from a ctrlc handler thread (no async-signal-safety
+    // concerns) before exiting. Installed before echo is disabled so there
+    // is no unprotected window; the traditional Ctrl-C exit status is 130.
+    // This command prompts at most once per process, so the handler thread
+    // outliving the prompt is harmless.
+    let original = t;
+    let _ = ctrlc::set_handler(move || {
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &original);
+        }
+        std::process::exit(130);
+    });
     let mut no_echo = t;
     no_echo.c_lflag &= !libc::ECHO;
     if unsafe { libc::tcsetattr(0, libc::TCSANOW, &no_echo) } != 0 {
@@ -356,10 +376,10 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
         settings.monitor_addr.clone(),
         settings.monitor_queue_len,
     );
-    if !settings.edge_passphrase_path.exists() {
+    if !settings.edge_secret_path.exists() {
         web_safe_block::log_err(&format!(
-            "web-safe-block: warning: no edge pass phrase file at {}, so CF-Connecting-IP is trusted from any loopback peer: any local process (including the protected app) can choose the client IP used for the login rate limit, the monitor and X-Forwarded-For; create one with: web-safe-block{} set-edge-passphrase < phrase.txt",
-            settings.edge_passphrase_path.display(),
+            "web-safe-block: warning: no edge secret file at {}, so CF-Connecting-IP is trusted from any loopback peer: any local process (including the protected app) can choose the client IP used for the login rate limit, the monitor and X-Forwarded-For; create one with: web-safe-block{} generate-edge-secret",
+            settings.edge_secret_path.display(),
             c_flag(config_path)
         ));
         if !settings.listen_addr.ip().to_canonical().is_loopback() {
@@ -424,9 +444,10 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
             Err(e) => return serve_fail(format!("failed to bind monitor {monitor_addr}: {e}")),
         };
         let bound_monitor = monitor_listener.local_addr();
-        if let Err(e) = monitor::spawn_monitor(monitor_listener, events, auth.map(Arc::new)) {
-            return serve_fail(format!("cannot start monitor: {e}"));
-        }
+        let monitor = match monitor::spawn_monitor(monitor_listener, events, auth.map(Arc::new)) {
+            Ok(m) => m,
+            Err(e) => return serve_fail(format!("cannot start monitor: {e}")),
+        };
         // Report the addresses actually bound: port 0 resolves to a real port
         // and a unix monitor reports its published path.
         let bound = listener.local_addr().map(|a| a.to_string());
@@ -439,10 +460,35 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
             settings.session_ttl_secs,
             settings.cookie_secure
         ));
-        let rc = match web_safe_block::serve(listener, router, limits, shutdown_signal()).await {
+        // The monitor is a core part of the service: if its accept thread
+        // dies (fatal listener error or panic), shut down rather than run
+        // on silently without access reporting.
+        let health = monitor.health();
+        let watchdog = async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Some(e) = health.fatal_error() {
+                    return format!("monitor accept loop failed: {e}");
+                }
+                if health.is_finished() {
+                    return "monitor accept thread stopped unexpectedly".to_string();
+                }
+            }
+        };
+        let shutdown = async move {
+            tokio::select! {
+                () = shutdown_signal() => {}
+                msg = watchdog => {
+                    web_safe_block::log_err(&format!("web-safe-block: {msg}; shutting down"));
+                }
+            }
+        };
+        let rc = match web_safe_block::serve(listener, router, limits, shutdown).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => serve_fail(format!("server error: {e}")),
         };
+        // Stop and join the monitor threads before unpublishing the socket.
+        monitor.shutdown();
         drop(monitor_guard);
         rc
     })

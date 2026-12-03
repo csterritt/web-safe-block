@@ -227,7 +227,7 @@ pub(crate) async fn spawn_proxy_serve(
     let events = Arc::new(EventQueue::new(queue_len));
     let monitor_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let monitor_addr = monitor_listener.local_addr().unwrap();
-    monitor::spawn_monitor(
+    let monitor = monitor::spawn_monitor(
         monitor::MonitorListener::Tcp(monitor_listener),
         events.clone(),
         None,
@@ -236,9 +236,9 @@ pub(crate) async fn spawn_proxy_serve(
     let edge_path = db
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
-        .join(edge_auth::EDGE_PASSPHRASE_FILE);
+        .join(edge_auth::EDGE_SECRET_FILE);
     if let Some(phrase) = edge_phrase {
-        edge_auth::write_passphrase_file(&edge_path, phrase).unwrap();
+        edge_auth::write_secret_file(&edge_path, phrase).unwrap();
     }
     let config = Config {
         users: Arc::new(UserStore::open(db).unwrap()),
@@ -248,15 +248,17 @@ pub(crate) async fn spawn_proxy_serve(
         cookie_secure: false,
         fail_delay: Duration::ZERO,
         limits,
-        edge_auth: EdgeAuth::new(edge_path, hash_slot.clone()),
+        edge_auth: EdgeAuth::new(edge_path),
         hash_slot,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = web_safe_block::build_router(config, events).unwrap();
     let serve = tokio::spawn(async move {
-        // The db's TempDir lives exactly as long as the server that uses it.
+        // The db's TempDir and the monitor live exactly as long as the
+        // server that uses them.
         let _keep = keep;
+        let _monitor = monitor;
         web_safe_block::serve(listener, router, limits, shutdown)
             .await
             .unwrap()
@@ -529,20 +531,15 @@ pub(crate) fn run_set_monitor_passphrase(
     child.wait_with_output().unwrap()
 }
 
-pub(crate) fn run_set_edge_passphrase(dir: &std::path::Path, input: &str) -> std::process::Output {
-    let mut child = bin()
-        .arg("set-edge-passphrase")
+pub(crate) fn run_generate_edge_secret(dir: &std::path::Path) -> std::process::Output {
+    bin()
+        .arg("generate-edge-secret")
         .current_dir(dir)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    if let Err(e) = child.stdin.take().unwrap().write_all(input.as_bytes())
-        && e.kind() != std::io::ErrorKind::BrokenPipe
-    {
-        panic!("{e}");
-    }
-    child.wait_with_output().unwrap()
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap()
 }
 
 pub(crate) fn serve_fails_with(dir: &std::path::Path, needle: &str) {

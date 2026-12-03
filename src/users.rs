@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{self, PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::Rng;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use subtle::ConstantTimeEq;
 
 use crate::util::{LockExt, to_hex};
 
@@ -23,7 +24,6 @@ const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS users (
     user_name   TEXT    NOT NULL UNIQUE COLLATE NOCASE,
-    salt        TEXT    NOT NULL,
     pass_phrase TEXT    NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -89,9 +89,9 @@ pub fn normalize_phrase(s: &str) -> zeroize::Zeroizing<String> {
 
 pub const MIN_PHRASE_CHARS: usize = 20;
 
-/// Minimum length for the monitor and edge pass phrases after whitespace
-/// is stripped; both are normalized like user pass phrases.
-pub const MIN_MONITOR_EDGE_PHRASE_CHARS: usize = 32;
+/// Minimum length for the monitor pass phrase after whitespace is
+/// stripped; it is normalized like a user pass phrase.
+pub const MIN_MONITOR_PHRASE_CHARS: usize = 32;
 
 fn strength_problem(chars: &[char], min_chars: usize, length: &str) -> Option<String> {
     let mut problems = Vec::new();
@@ -134,18 +134,25 @@ pub fn new_salt() -> String {
     to_hex(&bytes)
 }
 
-/// Argon2id parameters: OWASP's 12 MiB / t=3, p=1 option, chosen because the
-/// target server has ~67 MB free.
+/// Argon2id parameters for newly written credentials: OWASP's 12 MiB /
+/// t=3, p=1 option, chosen because the target server has ~67 MB free.
+/// Stored credentials carry their own parameters in the PHC string, so
+/// raising these constants does not break existing users; it only makes
+/// new (or re-set) pass phrases stronger.
 const ARGON2_M_COST_KIB: u32 = 12 * 1024;
 const ARGON2_T_COST: u32 = 3;
 const ARGON2_P_COST: u32 = 1;
 const ARGON2_OUT_LEN: usize = 32;
 
-/// Fixed salt hashed for unknown user names so lookup time is uniform.
-const DUMMY_SALT: &str = "00000000000000000000000000000000";
+/// Generous bounds on the parameters a stored credential may ask for:
+/// enough headroom for future cost upgrades, small enough that a corrupt
+/// database row or credential file cannot turn verification into a
+/// memory or CPU bomb.
+const MAX_STORED_M_COST_KIB: u32 = 1024 * 1024;
+const MAX_STORED_T_COST: u32 = 16;
+const MAX_STORED_P_COST: u32 = 4;
 
-/// Argon2id (version 0x13) of `input` with `salt`, as lowercase hex.
-fn hash_bytes(salt: &str, input: &[u8]) -> Result<String, argon2::Error> {
+fn argon2() -> Argon2<'static> {
     let params = Params::new(
         ARGON2_M_COST_KIB,
         ARGON2_T_COST,
@@ -153,35 +160,74 @@ fn hash_bytes(salt: &str, input: &[u8]) -> Result<String, argon2::Error> {
         Some(ARGON2_OUT_LEN),
     )
     .expect("fixed argon2 parameters are valid");
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; ARGON2_OUT_LEN];
-    argon2.hash_password_into(input, salt.as_bytes(), &mut out)?;
-    Ok(to_hex(&out))
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
 
-/// Argon2id (version 0x13) of the normalized phrase with the per-user salt,
-/// as lowercase hex; this is what is stored in the database.
-pub fn hash_phrase(salt: &str, phrase: &str) -> Result<String, argon2::Error> {
+/// Argon2id of the normalized phrase with a fresh random salt, as a
+/// standard PHC string (`$argon2id$v=19$m=...,t=...,p=...$salt$hash`);
+/// this is what is stored in the database and credential files.
+pub fn hash_phrase(phrase: &str) -> Result<String, password_hash::Error> {
     let normalized = normalize_phrase(phrase);
-    hash_bytes(salt, normalized.as_bytes())
+    hash_normalized_phrase(&normalized)
 }
 
-/// Constant-time check that `phrase` hashes under `salt` to `expected_hex`;
-/// shared by user logins and the monitor and edge pass phrases.
-pub fn verify_phrase(salt: &str, phrase: &str, expected_hex: &str) -> Result<bool, argon2::Error> {
-    let computed = hash_phrase(salt, phrase)?;
-    Ok(hex_eq(&computed, expected_hex))
+/// [`hash_phrase`] for a phrase already normalized by the caller.
+pub(crate) fn hash_normalized_phrase(phrase: &str) -> Result<String, password_hash::Error> {
+    let mut salt = [0u8; 16];
+    rand::rng().fill_bytes(&mut salt);
+    argon2()
+        .hash_password_with_salt(phrase.as_bytes(), &salt)
+        .map(|h| h.to_string())
+}
+
+/// Parse a stored PHC string, enforcing the algorithm and the sanity
+/// bounds on its cost parameters.
+pub(crate) fn checked_phc(phc: &str) -> Result<PasswordHash, password_hash::Error> {
+    let parsed = PasswordHash::new(phc)?;
+    if parsed.algorithm.as_str() != "argon2id" {
+        return Err(password_hash::Error::Algorithm);
+    }
+    // A credential must carry both a salt and a hash output; the PHC
+    // format itself makes both optional.
+    if parsed.salt.is_none() || parsed.hash.is_none() {
+        return Err(password_hash::Error::EncodingInvalid);
+    }
+    let params = Params::try_from(&parsed)?;
+    if params.m_cost() > MAX_STORED_M_COST_KIB
+        || params.t_cost() > MAX_STORED_T_COST
+        || params.p_cost() > MAX_STORED_P_COST
+    {
+        return Err(password_hash::Error::ParamsInvalid);
+    }
+    Ok(parsed)
+}
+
+/// Constant-time check that `phrase` matches the stored PHC string,
+/// using the cost parameters encoded in the string itself; shared by
+/// user logins and the monitor pass phrase.
+pub fn verify_phrase(phrase: &str, expected_phc: &str) -> Result<bool, password_hash::Error> {
+    let normalized = normalize_phrase(phrase);
+    verify_normalized_phrase(&normalized, expected_phc)
 }
 
 /// Constant-time check for a phrase already normalized by the caller.
 pub(crate) fn verify_normalized_phrase(
-    salt: &str,
     phrase: &str,
-    expected_hex: &str,
-) -> Result<bool, argon2::Error> {
-    let computed = hash_bytes(salt, phrase.as_bytes())?;
-    Ok(hex_eq(&computed, expected_hex))
+    expected_phc: &str,
+) -> Result<bool, password_hash::Error> {
+    let parsed = checked_phc(expected_phc)?;
+    match Argon2::default().verify_password(phrase.as_bytes(), &parsed) {
+        Ok(()) => Ok(true),
+        Err(password_hash::Error::PasswordInvalid) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
+
+/// A valid PHC string verified for unknown user names so lookup time is
+/// uniform. Computed once per process with the current cost parameters;
+/// the phrase itself is irrelevant because only the cost matters.
+static DUMMY_PHC: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| hash_normalized_phrase("00000000000000000000dummy").unwrap());
 
 /// `name` as a double-quoted SQL identifier (PRAGMAs take no bind params).
 fn quoted(name: &str) -> String {
@@ -263,14 +309,7 @@ fn schema_problem(
     sessions: &[ColInfo],
 ) -> rusqlite::Result<Option<String>> {
     const EXPECTED: &[(&str, &[(&str, &str)])] = &[
-        (
-            "users",
-            &[
-                ("user_name", "TEXT"),
-                ("salt", "TEXT"),
-                ("pass_phrase", "TEXT"),
-            ],
-        ),
+        ("users", &[("user_name", "TEXT"), ("pass_phrase", "TEXT")]),
         (
             "sessions",
             &[
@@ -716,14 +755,12 @@ fn add_users_inner(
             *skipped += 1;
             continue;
         }
-        let salt = new_salt();
-        match hash_phrase(&salt, &phrase) {
+        match hash_phrase(&phrase) {
             Ok(hash) => {
                 seen.insert(name.to_ascii_lowercase());
                 pending.push(Pending {
                     line_no,
                     name: name.to_string(),
-                    salt,
                     hash,
                 });
             }
@@ -747,7 +784,6 @@ fn add_users_inner(
 struct Pending {
     line_no: usize,
     name: String,
-    salt: String,
     hash: String,
 }
 
@@ -772,9 +808,9 @@ fn commit_users(
     let mut messages = Vec::new();
     for p in pending {
         let changed = tx.execute(
-            "INSERT INTO users (user_name, salt, pass_phrase) \
-             VALUES (?1, ?2, ?3) ON CONFLICT(user_name) DO NOTHING",
-            params![p.name, p.salt, p.hash],
+            "INSERT INTO users (user_name, pass_phrase) \
+             VALUES (?1, ?2) ON CONFLICT(user_name) DO NOTHING",
+            params![p.name, p.hash],
         )?;
         if changed == 0 {
             let _ = writeln!(
@@ -912,32 +948,26 @@ impl UserStore {
     }
 
     /// The stored spelling of `user_name` (matched case-insensitively) if
-    /// `phrase` matches its salted hash; None for an unknown name or wrong
-    /// phrase. Always runs one Argon2 hash so response time doesn't reveal
-    /// whether the name exists.
+    /// `phrase` matches its stored PHC hash; None for an unknown name or
+    /// wrong phrase. Always runs one Argon2 hash so response time doesn't
+    /// reveal whether the name exists.
     pub fn lookup(&self, user_name: &str, phrase: &str) -> rusqlite::Result<Option<String>> {
         let row = self
             .conn
             .lock_or_recover()
             .query_row(
-                "SELECT user_name, salt, pass_phrase FROM users \
+                "SELECT user_name, pass_phrase FROM users \
                  WHERE user_name = ?1",
                 [user_name.trim()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?;
         // Callers serialize hashing (Config::hash_slot) so at most one
         // 12 MiB Argon2 run happens at a time.
         match row {
-            Some((name, salt, hash)) => {
-                // A stored row whose salt cannot be hashed is a data error.
-                let ok = verify_phrase(&salt, phrase, &hash).map_err(|e| {
+            Some((name, phc)) => {
+                // A stored row that cannot be parsed is a data error.
+                let ok = verify_phrase(phrase, &phc).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         1,
                         rusqlite::types::Type::Text,
@@ -947,16 +977,11 @@ impl UserStore {
                 Ok(ok.then_some(name))
             }
             None => {
-                let _ = hash_phrase(DUMMY_SALT, phrase);
+                let _ = verify_phrase(phrase, &DUMMY_PHC);
                 Ok(None)
             }
         }
     }
-}
-
-/// Constant-time comparison of two same-format hash strings (hex).
-fn hex_eq(a: &str, b: &str) -> bool {
-    a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
 #[cfg(test)]
@@ -980,35 +1005,33 @@ mod tests {
     }
 
     #[test]
-    fn hash_is_argon2id_of_normalized() {
-        // Deterministic, and the phrase is normalized before hashing.
-        assert_eq!(
-            hash_phrase("aaaaaaaa", "abc").unwrap(),
-            hash_phrase("aaaaaaaa", "abc").unwrap()
-        );
-        assert_eq!(
-            hash_phrase("aaaaaaaa", " A b C ").unwrap(),
-            hash_phrase("aaaaaaaa", "abc").unwrap()
-        );
-        assert_eq!(hash_phrase("aaaaaaaa", "abc").unwrap().len(), 64);
-        // Same phrase, different salts -> different hashes.
-        assert_ne!(
-            hash_phrase("aaaaaaaa", "abc").unwrap(),
-            hash_phrase("bbbbbbbb", "abc").unwrap()
-        );
-        // Known answer: computed independently via the argon2 crate; the hex
-        // encode is kept local (not util::to_hex) so it stays an oracle.
-        let params = Params::new(12 * 1024, 3, 1, Some(32)).unwrap();
-        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut expected = [0u8; 32];
-        argon2
-            .hash_password_into(b"abc", b"somesalt", &mut expected)
-            .unwrap();
-        let expected = expected
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        assert_eq!(hash_phrase("somesalt", "abc").unwrap(), expected);
+    fn hash_is_phc_argon2id_of_normalized() {
+        // A fresh random salt each time, in a standard PHC string that
+        // records the cost parameters with the hash.
+        let a = hash_phrase("abc").unwrap();
+        let b = hash_phrase("abc").unwrap();
+        assert_ne!(a, b, "salts differ");
+        assert!(a.starts_with("$argon2id$v=19$m=12288,t=3,p=1$"), "{a}");
+        // The phrase is normalized before hashing, and verification uses
+        // the parameters encoded in the string.
+        assert!(verify_phrase("abc", &a).unwrap());
+        assert!(verify_phrase(" A b C ", &a).unwrap());
+        assert!(verify_phrase("abc", &b).unwrap());
+        assert!(!verify_phrase("abd", &a).unwrap());
+        // Malformed or foreign strings are data errors, not mismatches.
+        assert!(verify_phrase("abc", "not-a-phc").is_err());
+        assert!(verify_phrase("abc", &a.replace("argon2id", "argon2i")).is_err());
+        // Cost parameters outside the sanity bounds are rejected even
+        // though the string is syntactically valid.
+        assert!(verify_phrase("abc", &a.replace("m=12288", "m=2097152")).is_err());
+        assert!(verify_phrase("abc", &a.replace("t=3", "t=32")).is_err());
+        // A syntactically valid PHC string with different (weaker, but
+        // in-bounds) parameters verifies with *those* parameters — the
+        // format is upgrade-compatible.
+        let weak = a.replace("m=12288", "m=8").replace("t=3", "t=1");
+        // (The hash bytes no longer match the phrase because the cost
+        // changed, but parsing and verification must follow the string.)
+        assert!(!verify_phrase("abc", &weak).unwrap());
     }
 
     #[test]
@@ -1059,28 +1082,25 @@ mod tests {
         assert!(err.contains("line 7: skipped: pass phrase for 'mallory' is too weak"));
         assert!(!err.to_lowercase().contains("staple"));
 
-        let rows: Vec<(String, String, String)> = conn
-            .prepare("SELECT user_name, salt, pass_phrase FROM users ORDER BY rowid")
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT user_name, pass_phrase FROM users ORDER BY rowid")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].0, "alice");
-        assert_eq!(rows[0].1.len(), 32, "salt is 16 hex bytes");
-        assert_eq!(
-            rows[0].2,
-            hash_phrase(&rows[0].1, "correcthorsebatterystaple42!").unwrap()
+        assert!(
+            rows[0].1.starts_with("$argon2id$v=19$m=12288,t=3,p=1$"),
+            "{}",
+            rows[0].1
         );
+        assert!(verify_phrase("correct horse battery staple 42!", &rows[0].1).unwrap());
         // bob may share alice's phrase, but his salt and hash differ.
         assert_eq!(rows[1].0, "bob");
-        assert_eq!(
-            rows[1].2,
-            hash_phrase(&rows[1].1, "correct horse battery staple 42!").unwrap()
-        );
+        assert!(verify_phrase("correct horse battery staple 42!", &rows[1].1).unwrap());
         assert_ne!(rows[0].1, rows[1].1);
-        assert_ne!(rows[0].2, rows[1].2);
         assert_eq!(rows[2].0, "zoe");
     }
 
@@ -1366,8 +1386,8 @@ mod tests {
                 let conn = Connection::open(&self.path).unwrap();
                 conn.busy_timeout(Duration::ZERO).unwrap();
                 conn.execute(
-                    "INSERT INTO users (user_name, salt, pass_phrase) \
-                     VALUES ('concurrent', 's', 'h')",
+                    "INSERT INTO users (user_name, pass_phrase) \
+                     VALUES ('concurrent', 'h')",
                     [],
                 )
                 .expect("concurrent write while stdin is still open");
@@ -1499,7 +1519,6 @@ mod tests {
 
     const VALID_USERS: &str = "CREATE TABLE users (
         user_name   TEXT    NOT NULL UNIQUE COLLATE NOCASE,
-        salt        TEXT    NOT NULL,
         pass_phrase TEXT    NOT NULL
     )";
 
@@ -1508,22 +1527,23 @@ mod tests {
         let cases: &[(&str, &str)] = &[
             (
                 "CREATE TABLE users (
-                    user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                    salt TEXT NOT NULL
+                    user_name TEXT NOT NULL UNIQUE COLLATE NOCASE
                 )",
                 "users is missing column pass_phrase",
             ),
-            (
-                "CREATE TABLE users (
-                    user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                    pass_phrase TEXT NOT NULL
-                )",
-                "users is missing column salt",
-            ),
+            // The pre-PHC schema with its separate salt column is rejected
+            // rather than migrated.
             (
                 "CREATE TABLE users (
                     user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     salt TEXT NOT NULL,
+                    pass_phrase TEXT NOT NULL
+                )",
+                "users has unexpected column salt",
+            ),
+            (
+                "CREATE TABLE users (
+                    user_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     pass_phrase TEXT NOT NULL,
                     extra TEXT NOT NULL
                 )",
@@ -1532,7 +1552,6 @@ mod tests {
             (
                 "CREATE TABLE users (
                     user_name TEXT NOT NULL UNIQUE,
-                    salt TEXT NOT NULL,
                     pass_phrase TEXT NOT NULL
                 )",
                 "users.user_name must be UNIQUE COLLATE NOCASE",
@@ -1540,7 +1559,6 @@ mod tests {
             (
                 "CREATE TABLE users (
                     user_name TEXT NOT NULL,
-                    salt TEXT NOT NULL,
                     pass_phrase TEXT NOT NULL
                 )",
                 "users.user_name must be UNIQUE COLLATE NOCASE",
@@ -1548,7 +1566,6 @@ mod tests {
             (
                 "CREATE TABLE users (
                     user_name TEXT,
-                    salt TEXT NOT NULL,
                     pass_phrase TEXT NOT NULL
                 )",
                 "users.user_name must be TEXT NOT NULL",
@@ -1576,7 +1593,6 @@ mod tests {
         let (_dir, path) = schema_db(
             "CREATE TABLE users (
                 user_name TEXT NOT NULL COLLATE NOCASE,
-                salt TEXT NOT NULL,
                 pass_phrase TEXT NOT NULL
             ); CREATE UNIQUE INDEX \"part-idx\" ON users(user_name)
                WHERE user_name != '';",
@@ -1591,10 +1607,9 @@ mod tests {
         let (_dir, path) = schema_db(
             "CREATE TABLE users (
                 user_name TEXT NOT NULL COLLATE NOCASE,
-                salt TEXT NOT NULL,
                 pass_phrase TEXT NOT NULL
             ); CREATE UNIQUE INDEX expr_idx
-               ON users(user_name COLLATE NOCASE, lower(salt));",
+               ON users(user_name COLLATE NOCASE, lower(pass_phrase));",
         );
         let conn = Connection::open(&path).unwrap();
         let u = table_info(&conn, "users").unwrap();

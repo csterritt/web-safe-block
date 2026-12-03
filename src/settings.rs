@@ -26,11 +26,11 @@ users_db = "users.db"
 # Public-facing address (point Cloudflare Tunnel here).
 listen_addr = "127.0.0.1:8080"
 
-# Edge authentication is not a config setting. Create edge_passphrase next to
-# this file with `set-edge-passphrase`, and configure your CDN edge to stamp
-# that phrase in X-WSB-Edge-Auth; every request then needs that header or it is
-# refused with 403. Without the file: CF-Connecting-IP is trusted from loopback
-# peers only, and any local process can forge it.
+# Edge authentication is not a config setting. Create the edge_secret file next
+# to this one with `generate-edge-secret`, and configure your CDN edge to stamp
+# the printed secret in X-WSB-Edge-Auth; every request then needs that header
+# or it is refused with 403. Without the file: CF-Connecting-IP is trusted from
+# loopback peers only, and any local process can forge it.
 
 # Protected server: http://host:port (no path), or unix:/absolute/path.sock.
 upstream = "http://127.0.0.1:3000"
@@ -93,9 +93,9 @@ pub struct Settings {
     /// Resolved against the config file's directory.
     pub users_db: PathBuf,
     pub listen_addr: SocketAddr,
-    /// Edge pass phrase hash file, next to the config file (fixed name;
+    /// Edge secret digest file, next to the config file (fixed name;
     /// not a config key).
-    pub edge_passphrase_path: PathBuf,
+    pub edge_secret_path: PathBuf,
     pub upstream: Upstream,
     pub front_page_message: String,
     pub session_ttl_secs: u64,
@@ -116,7 +116,7 @@ impl std::fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("users_db", &self.users_db)
             .field("listen_addr", &self.listen_addr)
-            .field("edge_passphrase_path", &self.edge_passphrase_path)
+            .field("edge_secret_path", &self.edge_secret_path)
             .field("upstream", &self.upstream)
             .field("front_page_message", &self.front_page_message)
             .field("session_ttl_secs", &self.session_ttl_secs)
@@ -154,7 +154,8 @@ pub fn load(path: &Path) -> Result<Settings, String> {
         }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    // The file names the pass-phrase files, which hold credential hashes.
+    // The pass-phrase hash files have fixed names beside this file, so a
+    // world-readable config advertises exactly where the credentials live.
     users::warn_if_files_exposed(&[path.to_path_buf()]);
     let raw: RawSettings = toml::from_str(&text)
         .map_err(|e| format!("invalid config file {}: {e}", path.display()))?;
@@ -206,10 +207,10 @@ pub fn load(path: &Path) -> Result<Settings, String> {
         Some(dir) if raw.users_db.is_relative() => dir.join(&raw.users_db),
         _ => raw.users_db,
     };
-    let edge_passphrase_path = path
+    let edge_secret_path = path
         .parent()
-        .map(|dir| dir.join(crate::edge_auth::EDGE_PASSPHRASE_FILE))
-        .unwrap_or_else(|| PathBuf::from(crate::edge_auth::EDGE_PASSPHRASE_FILE));
+        .map(|dir| dir.join(crate::edge_auth::EDGE_SECRET_FILE))
+        .unwrap_or_else(|| PathBuf::from(crate::edge_auth::EDGE_SECRET_FILE));
     let monitor_passphrase_path = path
         .parent()
         .map(|dir| dir.join(crate::monitor_auth::MONITOR_PASSPHRASE_FILE))
@@ -217,7 +218,7 @@ pub fn load(path: &Path) -> Result<Settings, String> {
     Ok(Settings {
         users_db,
         listen_addr: raw.listen_addr,
-        edge_passphrase_path,
+        edge_secret_path,
         upstream,
         front_page_message: raw.front_page_message,
         session_ttl_secs: raw.session_ttl_secs,
@@ -233,7 +234,8 @@ pub fn load(path: &Path) -> Result<Settings, String> {
 }
 
 /// Write [`DEFAULT_CONFIG`] to `path`, refusing to overwrite an existing
-/// file. The file is created owner-only (0600), like the credential files beside it.
+/// file. The file is created owner-only (0600), like the credential files
+/// beside it, and both it and its directory entry are synced to disk.
 pub fn write_default(path: &Path) -> Result<(), String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -248,7 +250,12 @@ pub fn write_default(path: &Path) -> Result<(), String> {
         _ => format!("cannot create {}: {e}", path.display()),
     })?;
     file.write_all(DEFAULT_CONFIG.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    drop(file);
+    // create_new is atomic against other writers, but the directory entry
+    // itself needs a sync to survive a crash.
+    crate::passphrase_file::sync_dir(crate::passphrase_file::parent_dir(path))
 }
 
 #[cfg(test)]
@@ -298,7 +305,7 @@ mod tests {
             s.monitor_addr,
             crate::monitor::MonitorAddr::Unix(dir.join("monitor.sock"))
         );
-        assert_eq!(s.edge_passphrase_path, dir.join("edge_passphrase"));
+        assert_eq!(s.edge_secret_path, dir.join("edge_secret"));
         assert_eq!(s.monitor_passphrase_path, dir.join("monitor-passphrase"));
         assert_eq!(s.monitor_queue_len, 100);
         assert_eq!(s.max_header_size, 16384);
@@ -343,7 +350,7 @@ mod tests {
     fn unknown_setting() {
         let err = load_str(&format!("{DEFAULT_CONFIG}\nlisten_port = 1\n")).unwrap_err();
         assert!(err.contains("listen_port"), "{err}");
-        // edge_secret was removed in favour of edge_passphrase; strict config
+        // the plaintext edge_secret key is long gone; strict config
         // rejects the old key rather than silently keeping a plaintext secret.
         let err = load_str(&format!("{DEFAULT_CONFIG}\nedge_secret = \"x\"\n")).unwrap_err();
         assert!(err.contains("edge_secret"), "{err}");

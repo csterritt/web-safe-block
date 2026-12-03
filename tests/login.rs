@@ -8,7 +8,7 @@ use common::*;
 
 // With no edge pass phrase file (as in most of these tests), the loopback
 // peer is trusted and CF-Connecting-IP keys the rate limit — that is the
-// no-file contract; edge_passphrase_gates_and_trusts_cf_ip covers the
+// no-file contract; edge_secret_gates_and_trusts_cf_ip covers the
 // shared-secret mode.
 #[tokio::test]
 async fn rate_limit() {
@@ -58,12 +58,12 @@ async fn rate_limit() {
     assert_eq!(resp.status(), 303);
 }
 
-/// With an edge pass phrase file present, every request must carry exactly one matching
-/// X-WSB-Edge-Auth or it is 403 (reported as `forbidden`); a matching
+/// With an edge secret file present, every request must carry exactly one matching
+/// X-WSB-Edge-Auth or it is 403 (reported as `edge_auth_failed`); a matching
 /// request trusts CF-Connecting-IP regardless of the peer address, and
 /// the edge header is never forwarded upstream.
 #[tokio::test]
-async fn edge_passphrase_gates_and_trusts_cf_ip() {
+async fn edge_secret_gates_and_trusts_cf_ip() {
     let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
     let (_dir, db) = user_db();
     let secret = "edge-test-secret-000000000000000000001!";
@@ -104,7 +104,7 @@ async fn edge_passphrase_gates_and_trusts_cf_ip() {
         .unwrap();
     assert_eq!(resp.status(), 403);
     for _ in 0..5 {
-        assert_eq!(monitor.event()["kind"], "forbidden");
+        assert_eq!(monitor.event()["kind"], "edge_auth_failed");
     }
 
     // A request with no Host at all still gets 403: the edge check runs
@@ -117,18 +117,18 @@ async fn edge_passphrase_gates_and_trusts_cf_ip() {
         let (resp, _, _) = read_to_end(&mut rd, Duration::from_secs(2)).await;
         let text = String::from_utf8_lossy(&resp);
         assert!(text.starts_with("HTTP/1.1 403"), "{text}");
-        assert_eq!(monitor.event()["kind"], "forbidden");
+        assert_eq!(monitor.event()["kind"], "edge_auth_failed");
     }
 
     // Correct header: CF-Connecting-IP is trusted for the event ip and the
     // stamped X-Forwarded-For, and the edge header never reaches upstream.
     let cf = "198.51.100.9";
-    // Case and whitespace normalize away before verification.
+    // Whitespace is stripped before verification (case is significant).
     let resp = client
         .post(format!("{base}/__wsb/login"))
         .header(
             "x-wsb-edge-auth",
-            "EDGE-TEST-SECRET-000000000000000000001 !",
+            "edge-test-secret-000000000000000000001 !",
         )
         .header("cf-connecting-ip", cf)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")

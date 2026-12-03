@@ -13,6 +13,13 @@
 //! and slow or junk lines count against it too. At most one monitor may be
 //! connected at a time; extras get an error line and are closed.
 //!
+//! The threads are owned by the [`Monitor`] returned from
+//! [`spawn_monitor`]: finished client threads are reaped as the accept
+//! loop runs, a fatal accept error is recorded for [`Monitor::fatal_error`],
+//! and [`Monitor::shutdown`] stops and joins every thread. Dropping the
+//! `Monitor` without shutting it down only signals the threads to stop —
+//! they wind down within a second or two but are not joined.
+//!
 //! A connected monitor first receives one `daily_counts` line per
 //! retained day, then queued events as JSON lines, at most `MAX_BATCH`
 //! per write; events are marked consumed only once written and are
@@ -37,7 +44,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-pub use conn::spawn_monitor;
+pub use conn::{Monitor, spawn_monitor};
 pub use queue::EventQueue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -59,9 +66,13 @@ pub enum EventKind {
     Logout,
     /// The session could not be durably revoked; it remains valid.
     LogoutError,
-    /// Cross-site POST to a `/__wsb/` endpoint, or any request refused
-    /// for a missing or wrong edge-secret header; rejected unchanged.
+    /// Cross-site POST to a `/__wsb/` endpoint; rejected unchanged.
     Forbidden,
+    /// Missing, wrong, or duplicated edge-secret header while an
+    /// edge_secret file is in force; the request was refused with 403.
+    /// Counted separately from `forbidden` so a misconfigured edge or a
+    /// header-guessing scan is visible in the stream.
+    EdgeAuthFailed,
     /// Authenticated request forwarded upstream.
     Proxied,
     /// Authenticated request asking for a protocol upgrade (an `Upgrade`
@@ -148,6 +159,15 @@ impl MonitorListener {
         match self {
             MonitorListener::Tcp(l) => l.accept().map(|(s, _)| Box::new(s) as _),
             MonitorListener::Unix(l) => l.listener.accept().map(|(s, _)| Box::new(s) as _),
+        }
+    }
+
+    /// Put the listener into nonblocking mode so the accept loop can poll
+    /// its shutdown flag. Accepted streams do not inherit the flag.
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            MonitorListener::Tcp(l) => l.set_nonblocking(nonblocking),
+            MonitorListener::Unix(l) => l.listener.set_nonblocking(nonblocking),
         }
     }
 

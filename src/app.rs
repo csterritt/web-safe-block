@@ -59,12 +59,12 @@ pub fn build_router(config: Config, events: Arc<EventQueue>) -> Result<Router, S
         .route("/robots.txt", get(robots))
         .fallback(proxy_or_login)
         // Inside record_event so a rejected request is still reported.
-        // The edge pass phrase is checked before the Host is validated: a
+        // The edge secret is checked before the Host is validated: a
         // request without it gets a flat 403 no matter how malformed.
         .layer(middleware::from_fn(validate_host))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            require_edge_passphrase,
+            require_edge_secret,
         ))
         .layer(middleware::from_fn_with_state(state.clone(), record_event))
         .with_state(state))
@@ -84,21 +84,23 @@ async fn validate_host(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// With an edge pass phrase configured, every request — any path, including
+/// With an edge secret configured, every request — any path, including
 /// /robots.txt and /__wsb/* — must carry exactly one matching
 /// `x-wsb-edge-auth`; anything else is refused flat rather than falling
 /// back to the peer address (which would often be a privileged loopback
-/// in `X-Forwarded-For`). Reported as `forbidden` by record_event.
-async fn require_edge_passphrase(
+/// in `X-Forwarded-For`). Reported as `edge_auth_failed` by record_event —
+/// distinct from a cross-site `forbidden`, so a misconfigured edge (or a
+/// header-guessing scan) is visible in the monitor stream.
+async fn require_edge_secret(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let edge = edge_trust(&state, &mut req).await;
+    let edge = edge_trust(&state, &mut req);
     if edge.enabled && !edge.trusted {
         return with_outcome(
             plain_response(StatusCode::FORBIDDEN, "Forbidden"),
-            EventKind::Forbidden,
+            EventKind::EdgeAuthFailed,
             None,
         );
     }
@@ -107,7 +109,7 @@ async fn require_edge_passphrase(
 
 /// The request's cached edge-authentication outcome, computing it if the
 /// middleware order ever puts this consumer outside `record_event`.
-async fn edge_trust(state: &AppState, req: &mut Request) -> EdgeTrust {
+fn edge_trust(state: &AppState, req: &mut Request) -> EdgeTrust {
     if let Some(edge) = req.extensions().get::<EdgeTrust>().copied() {
         return edge;
     }
@@ -115,7 +117,7 @@ async fn edge_trust(state: &AppState, req: &mut Request) -> EdgeTrust {
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    let edge = state.config.edge_auth.check(req.headers(), peer).await;
+    let edge = state.config.edge_auth.check(req.headers(), peer);
     req.extensions_mut().insert(edge);
     edge
 }
@@ -256,7 +258,7 @@ async fn record_event(State(state): State<AppState>, mut req: Request, next: Nex
     });
     req.extensions_mut()
         .insert(EventSlot(Arc::downgrade(&pending)));
-    let edge = edge_trust(&state, &mut req).await;
+    let edge = edge_trust(&state, &mut req);
     if edge.trusted {
         let ip = client_key(req.headers(), peer, true);
         pending.ev.lock_or_recover().ip = ip;
