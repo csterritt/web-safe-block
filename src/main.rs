@@ -224,8 +224,8 @@ fn generate_edge_secret(settings: Settings) -> ExitCode {
         Ok(()) => {
             println!("{secret}");
             eprintln!(
-                "web-safe-block: wrote edge secret digest to {}; restart serve to use it.\
-                 The secret above is shown once: copy it into your CDN edge configuration\
+                "web-safe-block: wrote edge secret digest to {}; restart serve to use it.\n\
+                 The secret above is shown once: copy it into your CDN edge configuration\n\
                  as the X-WSB-Edge-Auth header value now.",
                 settings.edge_secret_path.display()
             );
