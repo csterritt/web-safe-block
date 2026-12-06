@@ -4,8 +4,9 @@
 
 //! Header, cookie, and HTML helpers shared by the request handlers.
 
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::uri::Authority;
@@ -124,6 +125,14 @@ fn percent_decode(b: &[u8]) -> Vec<u8> {
 /// upstream may normalize or decode a path more than once before routing
 /// on it.
 pub(crate) fn is_reserved_path(path: &str) -> bool {
+    // With no '%' decoding changes nothing, so the slow path below would
+    // stop after checking the raw path once: do that without allocating.
+    if !path.contains('%') {
+        return path
+            .as_bytes()
+            .split(|c| *c == b'/' || *c == b'\\')
+            .any(|seg| seg.eq_ignore_ascii_case(b"__wsb"));
+    }
     let mut cur: Vec<u8> = path.as_bytes().to_vec();
     for round in 0..4 {
         if cur
@@ -262,9 +271,11 @@ pub(crate) fn rewrite_cache_control(headers: &mut HeaderMap) {
             out.push_str(&d);
         }
     }
-    if let Ok(v) = HeaderValue::from_str(&out) {
-        headers.insert(header::CACHE_CONTROL, v);
-    }
+    // `out` is built from header-safe text, but never let a parse failure
+    // drop the header: a gate answer without Cache-Control could be
+    // stored by a shared cache.
+    let v = HeaderValue::from_str(&out).unwrap_or_else(|_| HeaderValue::from_static("private"));
+    headers.insert(header::CACHE_CONTROL, v);
 }
 
 /// True if a Set-Cookie header value (raw bytes) sets the session cookie
@@ -471,11 +482,29 @@ pub(crate) fn cross_site(headers: &HeaderMap, secure: bool) -> bool {
                 let bare = origin
                     .find("://")
                     .is_some_and(|i| !origin[i + 3..].contains(['/', '?', '#']));
-                !scheme_ok
-                    || !bare
-                    || !u
-                        .authority()
-                        .is_some_and(|a| a.as_str().eq_ignore_ascii_case(host.trim()))
+                // Same-site means same (host, port): the Origin's scheme
+                // supplies its default port (https 443, http 80 — only
+                // scheme_ok origins reach this comparison) for whichever
+                // side omitted it.
+                let default_port = if u
+                    .scheme_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+                {
+                    443
+                } else {
+                    80
+                };
+                let same_site = match (
+                    u.authority().and_then(|a| authority_parts(a.as_str())),
+                    authority_parts(host.trim()),
+                ) {
+                    (Some((ah, ap)), Some((hh, hp))) => {
+                        ah.eq_ignore_ascii_case(hh)
+                            && ap.unwrap_or(default_port) == hp.unwrap_or(default_port)
+                    }
+                    _ => false,
+                };
+                !scheme_ok || !bare || !same_site
             }
             Err(_) => true,
         };
@@ -483,39 +512,68 @@ pub(crate) fn cross_site(headers: &HeaderMap, secure: bool) -> bool {
     true
 }
 
+/// Split "host", "host:port" or "[v6]:port" into (host text, port).
+/// Used by cross_site, which compares the already-validated Host header
+/// with an Origin's authority — both are well-formed by then.
+fn authority_parts(s: &str) -> Option<(&str, Option<u16>)> {
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        return match rest.strip_prefix(':') {
+            Some(p) => Some((host, Some(p.parse::<u16>().ok()?))),
+            None if rest.is_empty() => Some((host, None)),
+            None => None,
+        };
+    }
+    match s.split_once(':') {
+        Some((h, p)) => Some((h, Some(p.parse::<u16>().ok()?))),
+        None => Some((s, None)),
+    }
+}
+
 /// Remove hop-by-hop headers: `Connection`, the names it lists, and a fixed set.
 pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
-    let mut names: Vec<String> = Vec::new();
+    let mut names: Vec<header::HeaderName> = Vec::new();
     for hv in headers.get_all(header::CONNECTION).iter() {
-        if let Ok(s) = hv.to_str() {
-            for n in s.split(',') {
-                let n = n.trim();
+        // Parse as raw bytes: an obs-text token makes the whole value
+        // non-UTF-8, but must not hide the other tokens.
+        for token in hv.as_bytes().split(|b| *b == b',') {
+            let mut t = token;
+            while let Some((&b, rest)) = t.split_first()
+                && b.is_ascii_whitespace()
+            {
+                t = rest;
+            }
+            while let Some((&b, rest)) = t.split_last()
+                && b.is_ascii_whitespace()
+            {
+                t = rest;
+            }
+            if let Ok(name) = header::HeaderName::from_bytes(t) {
                 // Host and Content-Length are request framing, never
                 // hop-by-hop: a client cannot strip them via Connection.
-                if !n.is_empty()
-                    && !n.eq_ignore_ascii_case("host")
-                    && !n.eq_ignore_ascii_case("content-length")
+                if !name.as_str().eq_ignore_ascii_case("host")
+                    && !name.as_str().eq_ignore_ascii_case("content-length")
                 {
-                    names.push(n.to_string());
+                    names.push(name);
                 }
             }
         }
     }
-    names.extend([
-        "connection".to_string(),
-        "keep-alive".to_string(),
-        "proxy-connection".to_string(),
-        "te".to_string(),
-        "trailer".to_string(),
-        "transfer-encoding".to_string(),
-        "upgrade".to_string(),
-        "proxy-authorization".to_string(),
-        "proxy-authenticate".to_string(),
-    ]);
+    for fixed in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "proxy-authorization",
+        "proxy-authenticate",
+    ] {
+        names.push(header::HeaderName::from_static(fixed));
+    }
     for name in names {
-        if let Ok(hn) = name.parse::<header::HeaderName>() {
-            headers.remove(&hn);
-        }
+        headers.remove(&name);
     }
 }
 
@@ -545,6 +603,9 @@ pub(crate) fn strip_forwarding_headers(headers: &mut HeaderMap) {
         "front-end-https",
         "x-host",
         "x-original-host",
+        "cf-visitor",
+        "x-original-url",
+        "x-rewrite-url",
         EDGE_AUTH_HEADER,
     ];
     let names: Vec<header::HeaderName> = headers
@@ -573,28 +634,7 @@ pub(crate) fn valid_host(headers: &HeaderMap, uri: &Uri) -> bool {
     let Ok(host) = host.to_str() else {
         return false;
     };
-    if host.is_empty() || host.ends_with(':') {
-        return false;
-    }
-    let Ok(authority) = host.parse::<Authority>() else {
-        return false;
-    };
-    if authority.as_str().contains('@') {
-        return false;
-    }
-    // Authority::port() only reports a numeric port — "host:abc" parses
-    // with no port at all — so check the raw text: a ':' outside any
-    // brackets must introduce a port that parses as u16.
-    let raw_port = match (host.rfind(':'), host.rfind(']')) {
-        (Some(c), Some(b)) if c < b => None,
-        (Some(c), _) => Some(&host[c + 1..]),
-        (None, _) => None,
-    };
-    // "+80" would parse as u16 but is not a port a server can listen on;
-    // only bare digits are accepted.
-    if raw_port.is_some_and(|p| {
-        p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()
-    }) {
+    if !valid_authority(host) {
         return false;
     }
     if let Some(a) = uri.authority()
@@ -605,12 +645,53 @@ pub(crate) fn valid_host(headers: &HeaderMap, uri: &Uri) -> bool {
     true
 }
 
-/// Format as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
-pub(crate) fn rfc3339(t: SystemTime) -> String {
-    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
-    // Civil-from-days, H. Hinnant.
-    let z = days + 719_468;
+/// True if `s` is a usable HTTP authority: parses as `Authority`, has no
+/// userinfo and a non-empty host, uses brackets only around a valid IPv6
+/// literal, and ends in a bare-digit u16 port when a port is given.
+pub(crate) fn valid_authority(s: &str) -> bool {
+    if s.is_empty() || s.contains('@') {
+        return false;
+    }
+    let Ok(authority) = s.parse::<Authority>() else {
+        return false;
+    };
+    if authority.host().is_empty() {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        // Bracketed form is "[v6]" optionally followed by ":port"; the
+        // bracket contents must parse as an IPv6 literal.
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if v6.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        match after.strip_prefix(':') {
+            Some(port) => valid_port(port),
+            None => after.is_empty(),
+        }
+    } else {
+        if s.contains(['[', ']']) {
+            return false;
+        }
+        match s.split_once(':') {
+            Some((_, port)) => valid_port(port),
+            None => true,
+        }
+    }
+}
+
+/// "+80" parses as u16 but is not a port a server can listen on; only
+/// bare digits are accepted.
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// Days from the Unix epoch → (year, month, day), civil-from-days
+/// (H. Hinnant). Works across the whole i64 day range.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days.wrapping_add(719_468);
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -618,13 +699,32 @@ pub(crate) fn rfc3339(t: SystemTime) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    (yoe + era * 400 + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// Format `secs` (seconds since the Unix epoch) as `YYYY-MM-DDTHH:MM:SSZ`
+/// (UTC). Never panics: out-of-range inputs still format, with a wide year.
+pub(crate) fn rfc3339_secs(secs: u64) -> String {
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
     format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
         rem / 3600,
         rem % 3600 / 60,
         rem % 60
     )
+}
+
+/// Format `days` (days since the Unix epoch) as `YYYY-MM-DD`. Never
+/// panics.
+pub(crate) fn ymd(days: u64) -> String {
+    let (y, m, d) = civil_from_days(days as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Format as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+pub(crate) fn rfc3339(t: SystemTime) -> String {
+    rfc3339_secs(t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()))
 }
 
 /// `msg` prefixed with the UTC timestamp stamp used on every log line.
@@ -637,6 +737,26 @@ fn stamp(t: SystemTime, msg: &str) -> String {
 pub fn log_err(msg: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{}", stamp(SystemTime::now(), msg));
+}
+
+/// When set, [`log_warn`] prints warnings untimestamped — for CLI
+/// commands, whose output stays free of the serve log prefix.
+static PLAIN_WARNINGS: AtomicBool = AtomicBool::new(false);
+
+/// Make crate warnings print without the RFC 3339 timestamp prefix
+/// (plain `eprintln!` for CLI commands; `serve` keeps stamped lines).
+pub fn set_plain_warnings(on: bool) {
+    PLAIN_WARNINGS.store(on, Ordering::Relaxed);
+}
+
+/// A warning line: plain on stderr for CLI commands once
+/// [`set_plain_warnings`] is set, timestamped via [`log_err`] otherwise.
+pub(crate) fn log_warn(msg: &str) {
+    if PLAIN_WARNINGS.load(Ordering::Relaxed) {
+        eprintln!("{msg}");
+    } else {
+        log_err(msg);
+    }
 }
 
 /// One timestamped stdout line; write errors are ignored.
@@ -995,6 +1115,47 @@ mod tests {
             ]),
             false
         ));
+        // Default ports compare equal either way; a non-default port is
+        // cross-site. The Origin's scheme supplies the default.
+        assert!(!cross_site(
+            &h(&[
+                ("origin", "https://example.com"),
+                ("host", "example.com:443")
+            ]),
+            true
+        ));
+        assert!(!cross_site(
+            &h(&[
+                ("origin", "https://example.com:443"),
+                ("host", "example.com")
+            ]),
+            true
+        ));
+        assert!(cross_site(
+            &h(&[
+                ("origin", "https://example.com"),
+                ("host", "example.com:8443")
+            ]),
+            true
+        ));
+        assert!(cross_site(
+            &h(&[
+                ("origin", "https://example.com:443"),
+                ("host", "example.com:80")
+            ]),
+            true
+        ));
+        assert!(!cross_site(
+            &h(&[("origin", "http://example.com"), ("host", "example.com:80")]),
+            false
+        ));
+        assert!(cross_site(
+            &h(&[
+                ("origin", "http://example.com:443"),
+                ("host", "example.com")
+            ]),
+            false
+        ));
         assert!(cross_site(
             &h(&[("origin", "http://evil.example"), ("host", "example.com")]),
             false
@@ -1145,6 +1306,9 @@ mod tests {
             ("x-original-forwarded-for", "1.2.3.4"),
             ("client-ip", "1.2.3.4"),
             ("x-original-host", "example.com"),
+            ("cf-visitor", "{\"scheme\":\"https\"}"),
+            ("x-original-url", "/a"),
+            ("x-rewrite-url", "/b"),
             ("front-end-https", "on"),
             ("x-envoy-external-address", "1.2.3.4"),
             ("x-wsb-edge-auth", "s3cr3t"),
@@ -1162,6 +1326,39 @@ mod tests {
             ["cookie", "host", "x-keep-me"],
             "only non-forwarding headers survive: {left:?}"
         );
+    }
+
+    #[test]
+    fn strip_hop_by_hop_cases() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, x-echo"),
+        );
+        h.insert("x-echo", HeaderValue::from_static("drop me"));
+        h.insert("x-keep-me", HeaderValue::from_static("yes"));
+        strip_hop_by_hop(&mut h);
+        assert!(!h.contains_key("x-echo"));
+        assert!(!h.contains_key(header::CONNECTION));
+        assert!(h.contains_key("x-keep-me"));
+    }
+
+    #[test]
+    fn strip_hop_by_hop_obs_text_token() {
+        // A non-UTF-8 token is skipped alone: it must not hide the
+        // other listed names, and Host/Content-Length are never stripped.
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CONNECTION,
+            HeaderValue::from_bytes(b"x-garbage\xff, x-echo, host, content-length").unwrap(),
+        );
+        h.insert("x-echo", HeaderValue::from_static("drop me"));
+        h.insert(header::HOST, HeaderValue::from_static("example.com"));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("3"));
+        strip_hop_by_hop(&mut h);
+        assert!(!h.contains_key("x-echo"));
+        assert!(h.contains_key(header::HOST));
+        assert!(h.contains_key(header::CONTENT_LENGTH));
     }
 
     #[test]
@@ -1278,6 +1475,15 @@ mod tests {
             "example.com:+80",
             "example.com:-1",
             "[::1]:+80",
+            ":80",
+            "[]",
+            "[]:80",
+            "a[b]c",
+            "[::1]foo",
+            "[::1]:",
+            "[example.com]",
+            "[::1",
+            "a:b:c",
         ] {
             assert!(!valid_host(&host(bad.as_bytes()), &uri), "{bad}");
         }
@@ -1290,6 +1496,54 @@ mod tests {
         assert!(!valid_host(&host(b"example.com"), &abs));
         let abs: Uri = "http://Example.COM:8080/x".parse().unwrap();
         assert!(valid_host(&host(b"example.com:8080"), &abs));
+    }
+
+    #[test]
+    fn valid_authority_cases() {
+        for ok in [
+            "example.com",
+            "example.com:8080",
+            "[::1]",
+            "[::1]:80",
+            "127.0.0.1:3000",
+        ] {
+            assert!(valid_authority(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ":80",
+            "[]",
+            "[]:80",
+            "a[b]c",
+            "[::1]foo",
+            "[::1]:",
+            "host:abc",
+            "host:+80",
+            "[example.com]",
+            "user@host",
+            "a:b:c",
+        ] {
+            assert!(!valid_authority(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rfc3339_and_ymd_never_panic() {
+        // u64::MAX formats without panic; the year is wider than 4 digits
+        // and printed in full.
+        let s = rfc3339_secs(u64::MAX);
+        assert!(s.ends_with('Z'), "{s}");
+        let y: i64 = s.split('-').next().unwrap().parse().unwrap();
+        assert!(y > 9999, "{s}");
+        let d = ymd(u64::MAX); // wraps: day -1 is 1969-12-31 — no panic
+        assert_eq!(d, "1969-12-31");
+        let d = ymd(1_000_000_000_000);
+        let y: i64 = d.split('-').next().unwrap().parse().unwrap();
+        assert!(y > 9999, "{d}");
+        // Ordinary values stay right.
+        assert_eq!(rfc3339_secs(0), "1970-01-01T00:00:00Z");
+        assert_eq!(ymd(0), "1970-01-01");
+        assert_eq!(ymd(20_000), "2024-10-04");
     }
 
     #[test]

@@ -20,6 +20,9 @@ use axum::http::Uri;
 use axum::http::uri::{Authority, Scheme};
 
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::stall_io::StallTimeoutIo;
 
 /// Where authenticated requests are forwarded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,15 +105,67 @@ fn http_upstream(s: &str) -> Result<Uri, String> {
             "upstream must be an http:// URI with a host or unix:/path: {s:?}"
         ));
     }
-    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+    let authority = uri.authority().expect("checked above");
+    if authority.as_str().contains('@') {
         return Err(format!(
             "upstream must not contain userinfo (user:pass@): {s:?}"
         ));
+    }
+    if !crate::util::valid_authority(authority.as_str()) {
+        return Err(format!("upstream has an invalid authority: {s:?}"));
+    }
+    if authority.port_u16() == Some(0) {
+        return Err(format!("upstream port must be non-zero: {s:?}"));
     }
     if uri.path_and_query().is_some_and(|pq| pq != "/") {
         return Err(format!("upstream must not have a path or query: {s:?}"));
     }
     Ok(uri)
+}
+
+/// Wraps a connector's established streams in `StallTimeoutIo`: a write
+/// to the upstream that stays pending for `stall` fails the connection
+/// (e.g. a request body the upstream has stopped draining).
+#[derive(Clone)]
+pub(crate) struct StallConnector<C> {
+    inner: C,
+    stall: Duration,
+}
+
+impl<C> StallConnector<C> {
+    pub(crate) fn new(inner: C, stall: Duration) -> Self {
+        StallConnector { inner, stall }
+    }
+}
+
+impl<C, T> tower::Service<Uri> for StallConnector<C>
+where
+    C: tower::Service<Uri, Response = TokioIo<T>>,
+    C::Future: Send + 'static,
+    C::Error: Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    type Response = TokioIo<StallTimeoutIo<T>>;
+    type Error = C::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<TokioIo<StallTimeoutIo<T>>, C::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), C::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let stall = self.stall;
+        let fut = self.inner.call(uri);
+        Box::pin(async move {
+            let io = fut.await?;
+            Ok(TokioIo::new(StallTimeoutIo::new(
+                io.into_inner(),
+                stall,
+                "upstream write stalled",
+            )))
+        })
+    }
 }
 
 /// A connector that dials the configured unix socket, ignoring the request
@@ -154,7 +209,7 @@ impl tower::Service<Uri> for UnixConnector {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

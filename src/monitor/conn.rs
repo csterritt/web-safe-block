@@ -31,8 +31,6 @@ const IDLE_CHECK: Duration = Duration::from_secs(1);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_WAIT: Duration = Duration::from_millis(100);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the accept loop sleeps between polls of its shutdown flag.
-const ACCEPT_POLL: Duration = Duration::from_millis(50);
 /// Longest a single auth read may block, so a shutting-down monitor does
 /// not wait the whole auth timeout to join the client thread.
 const AUTH_READ_BLOCK: Duration = Duration::from_millis(500);
@@ -59,7 +57,38 @@ struct Shared {
     /// The error that killed the accept loop, if it died on its own.
     fatal: Mutex<Option<String>>,
     /// Live client threads; finished ones are reaped by the accept loop.
-    clients: Mutex<Vec<thread::JoinHandle<()>>>,
+    clients: Mutex<Vec<ClientEntry>>,
+    /// Write end of the accept loop's wake pipe: one byte wakes the
+    /// blocking poll so shutdown is immediate, not after a sleep.
+    wake: Mutex<std::os::unix::net::UnixStream>,
+}
+
+/// A live client thread plus a second handle on its stream, so shutdown
+/// can cut a blocked read or write short instead of waiting it out.
+struct ClientEntry {
+    handle: thread::JoinHandle<()>,
+    stream: Option<Box<dyn MonitorStream>>,
+}
+
+/// `shutdown(Shutdown::Both)` on every registered client stream: blocked
+/// writes (a client that stopped reading) and reads return immediately,
+/// so joining the client threads never waits out WRITE_TIMEOUT.
+fn close_client_streams(shared: &Shared) {
+    for e in shared.clients.lock_or_recover().iter() {
+        if let Some(s) = &e.stream {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// Wake the accept loop so it reaps this thread's entry — and drops the
+/// registered stream clone, which would otherwise keep the client's
+/// socket open after the thread's own handle is gone.
+fn wake_reaper(shared: &Shared) {
+    use std::io::Write;
+    if let Ok(mut w) = shared.wake.lock() {
+        let _ = w.write_all(&[1]);
+    }
 }
 
 /// The threads of a running monitor. Shutdown is explicit:
@@ -93,14 +122,18 @@ impl Monitor {
 
     fn signal(&self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        // Wake the blocking poll: one byte on the pipe. Nonblocking, so a
+        // full pipe (a byte already pending) cannot stall a signal.
+        wake_reaper(&self.shared);
     }
 
     /// Signal shutdown and join the accept thread — which joins every
-    /// client thread before exiting. Client threads poll the flag in
-    /// their waits, so this returns within a few seconds even with a
-    /// connected monitor.
+    /// client thread before exiting. Client streams are shut down first,
+    /// so a client that stopped reading does not hold this for
+    /// WRITE_TIMEOUT (30s); the join is then seconds at most.
     pub fn shutdown(mut self) {
         self.signal();
+        close_client_streams(&self.shared);
         if let Some(h) = self.accept.take()
             && h.join().is_err()
         {
@@ -137,24 +170,28 @@ impl MonitorHealth {
 /// Run the monitor on its own OS thread. Each accepted client is served on a
 /// further thread so a second client can be turned away immediately. With
 /// `auth` configured, a client must send the pass phrase before it may see
-/// any events (see [`MonitorAuth`]); at most [`MONITOR_MAX_PENDING_AUTH`]
-/// connections may sit in the auth step at once. See [`Monitor`] for the
-/// thread lifecycle contract.
+/// any events (see [`MonitorAuth`]); at most 4 connections may sit in the
+/// auth step at once. See [`Monitor`] for the thread lifecycle contract.
 pub fn spawn_monitor(
     listener: MonitorListener,
     events: Arc<EventQueue>,
     auth: Option<Arc<MonitorAuth>>,
 ) -> io::Result<Monitor> {
+    // The shutdown wake pipe the accept loop polls next to the listener:
+    // a socket pair is portable to macOS and CLOEXEC, unlike pipe2.
+    let (wake_read, wake_write) = std::os::unix::net::UnixStream::pair()?;
+    wake_write.set_nonblocking(true)?;
     let shared = Arc::new(Shared {
         shutdown: AtomicBool::new(false),
         accept_done: AtomicBool::new(false),
         fatal: Mutex::new(None),
         clients: Mutex::new(Vec::new()),
+        wake: Mutex::new(wake_write),
     });
     let thread_shared = shared.clone();
     let accept = thread::Builder::new()
         .name("wsb-monitor".into())
-        .spawn(move || accept_loop(listener, events, auth, thread_shared))?;
+        .spawn(move || accept_loop(listener, events, auth, thread_shared, wake_read))?;
     Ok(Monitor {
         shared,
         accept: Some(accept),
@@ -175,9 +212,9 @@ fn reap_clients(shared: &Shared) {
     let mut clients = shared.clients.lock_or_recover();
     let mut i = 0;
     while i < clients.len() {
-        if clients[i].is_finished() {
+        if clients[i].handle.is_finished() {
             let h = clients.swap_remove(i);
-            if h.join().is_err() {
+            if h.handle.join().is_err() {
                 CLIENT_PANICKED.log("web-safe-block: monitor connection thread panicked");
             }
         } else {
@@ -191,6 +228,7 @@ fn accept_loop(
     events: Arc<EventQueue>,
     auth: Option<Arc<MonitorAuth>>,
     shared: Arc<Shared>,
+    wake_read: std::os::unix::net::UnixStream,
 ) {
     // Mark the thread as exited on any path out, including a panic.
     struct DoneGuard<'a>(&'a AtomicBool);
@@ -207,17 +245,48 @@ fn accept_loop(
         return;
     }
     let pending_auth = Arc::new(AtomicUsize::new(0));
+    let _ = wake_read.set_nonblocking(true);
     loop {
+        reap_clients(&shared);
+        // Block until the listener or the shutdown wake pipe is
+        // readable; nothing else in this loop needs a periodic wakeup.
+        let mut pfds = [
+            libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: {
+                    use std::os::fd::AsRawFd;
+                    wake_read.as_raw_fd()
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            log_err(&format!("web-safe-block: monitor poll failed: {e}"));
+            *shared.fatal.lock_or_recover() = Some(e.to_string());
+            break;
+        }
+        // Drain the wake pipe, then honor a pending shutdown.
+        if pfds[1].revents & libc::POLLIN != 0 {
+            use std::io::Read;
+            let mut buf = [0u8; 64];
+            while matches!((&wake_read).read(&mut buf), Ok(n) if n == buf.len()) {}
+        }
         if shared.shutdown.load(Ordering::SeqCst) {
             break;
         }
-        reap_clients(&shared);
         let mut stream = match listener.accept() {
             Ok(s) => s,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(ACCEPT_POLL);
-                continue;
-            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
                 if is_fatal_accept_error(&e) {
@@ -247,13 +316,18 @@ fn accept_loop(
             let conn_events = events.clone();
             let pending = pending_auth.clone();
             let conn_shared = shared.clone();
+            let registered = stream.try_clone().ok();
             let spawned = thread::Builder::new()
                 .name("wsb-monitor-conn".into())
                 .spawn(move || {
-                    serve_authenticated(stream, auth, &conn_events, &pending, &conn_shared)
+                    serve_authenticated(stream, auth, &conn_events, &pending, &conn_shared);
+                    wake_reaper(&conn_shared);
                 });
             match spawned {
-                Ok(h) => shared.clients.lock_or_recover().push(h),
+                Ok(h) => shared.clients.lock_or_recover().push(ClientEntry {
+                    handle: h,
+                    stream: registered,
+                }),
                 Err(e) => {
                     SPAWN_FAILED.log(&format!(
                         "web-safe-block: monitor connection thread spawn failed: {e}"
@@ -272,6 +346,7 @@ fn accept_loop(
         }
         let conn_events = events.clone();
         let conn_shared = shared.clone();
+        let registered = stream.try_clone().ok();
         let spawned = thread::Builder::new()
             .name("wsb-monitor-conn".into())
             .spawn(move || {
@@ -284,9 +359,13 @@ fn accept_loop(
                 }
                 let _guard = Guard(&conn_events);
                 let _ = serve_monitor(stream, &conn_events, &conn_shared);
+                wake_reaper(&conn_shared);
             });
         match spawned {
-            Ok(h) => shared.clients.lock_or_recover().push(h),
+            Ok(h) => shared.clients.lock_or_recover().push(ClientEntry {
+                handle: h,
+                stream: registered,
+            }),
             Err(e) => {
                 SPAWN_FAILED.log(&format!(
                     "web-safe-block: monitor connection thread spawn failed: {e}"
@@ -295,14 +374,15 @@ fn accept_loop(
             }
         }
     }
-    // Shutdown or fatal: ask the client threads to finish and join them
-    // all. They poll the flag in their waits, so this is seconds at most.
+    // Shutdown or fatal: ask the client threads to finish, cut their
+    // streams so blocked I/O returns now, and join them all.
     shared.shutdown.store(true, Ordering::SeqCst);
+    close_client_streams(&shared);
     loop {
         let h = shared.clients.lock_or_recover().pop();
         match h {
             Some(h) => {
-                if h.join().is_err() {
+                if h.handle.join().is_err() {
                     CLIENT_PANICKED.log("web-safe-block: monitor connection thread panicked");
                 }
             }
@@ -655,6 +735,7 @@ mod tests {
         e.kind = EventKind::LoginSucceeded;
         q.push(e);
         let mut finals = 0;
+        let mut last_day = String::new();
         loop {
             line.clear();
             r.read_line(&mut line).unwrap();
@@ -662,11 +743,15 @@ mod tests {
             if v["kind"] == "daily_counts" {
                 finals += 1;
                 assert!(finals <= RETAINED_DAYS);
+                last_day = v["day"].as_str().unwrap().to_string();
             } else {
                 assert_eq!(v["kind"], "login_succeeded");
                 break;
             }
         }
+        // The newest replayed day (10_000_000_000 - 1) formats in
+        // full — 8-digit year, no panic, no truncation.
+        assert_eq!(last_day, "27381040-01-26");
         q.disconnect();
     }
 
@@ -819,6 +904,58 @@ mod tests {
     }
 
     #[test]
+    fn stalled_reader_does_not_delay_shutdown() {
+        use std::os::fd::AsRawFd;
+        let q = Arc::new(EventQueue::new(100_000));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let monitor = spawn_monitor(MonitorListener::Tcp(listener), q.clone(), None).unwrap();
+        let s = TcpStream::connect(addr).unwrap();
+        // Shrink the client's receive buffer, then never read: the
+        // server-side write stalls on a full socket quickly.
+        let sz: libc::c_int = 4096;
+        unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &sz as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        // Fill the socket buffers: while the writer flows, acks keep the
+        // retained queue's oldest event near the newest pushed seq; once
+        // it stalls, the queue saturates at its byte cap and the lag
+        // between them grows past it — the stall signal, no fixed sleep.
+        let mut pushed = 0u64;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            for _ in 0..500 {
+                q.push(ev(&"/".repeat(1000)));
+                pushed += 1;
+            }
+            let (batch, _) = q.pending(Duration::ZERO);
+            let front = batch.first().map(|e| e.seq).unwrap_or(0);
+            if pushed - front > 3000 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer never stalled (lag {} after {pushed} pushes)",
+                pushed - front
+            );
+        }
+        let t = std::time::Instant::now();
+        monitor.shutdown();
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "shutdown took {:?} — a stalled reader should not hold it",
+            t.elapsed()
+        );
+        drop(s);
+    }
+
+    #[test]
     fn pending_client_does_not_hold_the_slot() {
         let q = Arc::new(EventQueue::new(10));
         let (addr, _monitor) = auth_monitor(
@@ -826,9 +963,10 @@ mod tests {
             Duration::from_secs(30),
             Duration::from_millis(50),
         );
-        // An unauthenticated client stays parked in the auth step...
+        // An unauthenticated client stays parked in the auth step — its
+        // auth_required line proves the pending slot was counted (the
+        // counter increments before the client thread starts)...
         let (_parked, _r) = auth_client(addr, None);
-        std::thread::sleep(Duration::from_millis(100));
         // ...while an authenticated one still gets the stream.
         let (_s, mut r) = auth_client(addr, Some(PHRASE));
         assert_eq!(next_line(&mut r).unwrap()["kind"], "daily_counts");
@@ -843,11 +981,12 @@ mod tests {
             Duration::from_secs(30),
             Duration::from_millis(50),
         );
+        // Each auth_client read the auth_required line, so every parked
+        // connection is already counted pending when this loop ends.
         let mut parked = Vec::new();
         for _ in 0..MONITOR_MAX_PENDING_AUTH {
             parked.push(auth_client(addr, None));
         }
-        std::thread::sleep(Duration::from_millis(100));
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut r = std::io::BufReader::new(s);
@@ -885,6 +1024,12 @@ mod tests {
             Ok(())
         }
         fn set_write_timeout(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn try_clone(&self) -> io::Result<Box<dyn MonitorStream>> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no clone"))
+        }
+        fn shutdown(&self, _: std::net::Shutdown) -> io::Result<()> {
             Ok(())
         }
     }
@@ -1047,7 +1192,7 @@ mod tests {
         let monitor = spawn_monitor(MonitorListener::Tcp(listener), q, None).unwrap();
         let health = monitor.health();
         assert!(!health.is_finished());
-        assert!(!TcpStream::connect(addr).is_err());
+        assert!(TcpStream::connect(addr).is_ok());
         drop(monitor);
         for _ in 0..100 {
             if health.is_finished() {

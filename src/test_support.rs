@@ -81,7 +81,8 @@ pub(crate) fn state_with_alice(fail_delay: Duration) -> (TempDir, AppState) {
         cookie_secure: false,
         fail_delay,
         limits: Limits::default(),
-        edge_auth: crate::edge_auth::EdgeAuth::new(dir.join(crate::edge_auth::EDGE_SECRET_FILE)),
+        edge_auth: crate::edge_auth::EdgeAuth::load(&dir.join(crate::edge_auth::EDGE_SECRET_FILE))
+            .unwrap(),
         hash_slot,
     };
     (dir, AppState::new(config, Arc::new(EventQueue::new(10))))

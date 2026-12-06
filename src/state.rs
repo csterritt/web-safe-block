@@ -18,8 +18,7 @@ use crate::edge_auth::EdgeAuth;
 use crate::monitor::EventQueue;
 use crate::sessions::Session;
 use crate::settings::Settings;
-use crate::upstream::UnixConnector;
-use crate::upstream::Upstream;
+use crate::upstream::{StallConnector, UnixConnector, Upstream};
 use crate::users::UserStore;
 
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +50,9 @@ pub struct Limits {
     pub header_read_timeout: Duration,
     /// A write to the client may stall for at most this long.
     pub client_write_stall_timeout: Duration,
+    /// A write to the upstream (e.g. a request body it has stopped
+    /// draining) may stall for at most this long.
+    pub upstream_write_stall_timeout: Duration,
     /// The login form body must arrive within this long.
     pub request_body_timeout: Duration,
     /// At most this many client connections are served at once; further
@@ -92,6 +94,7 @@ impl Default for Limits {
             max_login_waiters: 32,
             header_read_timeout: Duration::from_secs(30),
             client_write_stall_timeout: Duration::from_secs(60),
+            upstream_write_stall_timeout: Duration::from_secs(60),
             request_body_timeout: Duration::from_secs(15),
             max_connections: 100,
             max_header_size: 16 * 1024,
@@ -122,15 +125,15 @@ pub struct Config {
     /// Serializes Argon2 hashing so at most one ~12 MiB run happens at a
     /// time; shared by logins and the monitor pass phrase check.
     pub hash_slot: Arc<tokio::sync::Mutex<()>>,
-    /// Lazily checked edge secret. When its file exists, requests must
-    /// carry a matching `x-wsb-edge-auth` header (else 403) and
+    /// The edge secret loaded at startup. When its file exists, requests
+    /// must carry a matching `x-wsb-edge-auth` header (else 403) and
     /// `CF-Connecting-IP` is believed regardless of peer address; when it
     /// does not, the loopback-trust rule applies.
     pub edge_auth: EdgeAuth,
 }
 
 impl Config {
-    pub fn new(settings: &Settings, users: UserStore) -> Self {
+    pub fn new(settings: &Settings, users: UserStore, edge_auth: EdgeAuth) -> Self {
         let hash_slot = Arc::new(tokio::sync::Mutex::new(()));
         Config {
             users: Arc::new(users),
@@ -146,7 +149,7 @@ impl Config {
                 max_connections: settings.max_connections,
                 ..Limits::default()
             },
-            edge_auth: EdgeAuth::new(settings.edge_secret_path.clone()),
+            edge_auth,
             hash_slot,
         }
     }
@@ -174,11 +177,13 @@ pub(crate) struct AppState {
 }
 
 /// The hyper client used to reach upstream — TCP for `http://`, a unix
-/// domain socket for `unix:/path`. Both share the connect timeout.
+/// domain socket for `unix:/path`. Both share the connect timeout, and
+/// both connectors wrap their streams in a write-stall timeout so an
+/// upstream that stops draining a request body fails the connection.
 #[derive(Clone)]
 pub(crate) enum UpstreamClient {
-    Tcp(Client<HttpConnector, Body>),
-    Unix(Client<UnixConnector, Body>),
+    Tcp(Client<StallConnector<HttpConnector>, Body>),
+    Unix(Client<StallConnector<UnixConnector>, Body>),
 }
 
 impl UpstreamClient {
@@ -204,16 +209,17 @@ impl AppState {
                 .http1_max_buf_size(config.limits.upstream_max_buf_size.max(8192));
             b
         };
+        let stall = config.limits.upstream_write_stall_timeout;
         let client = match &config.upstream {
             Upstream::Http(_) => {
                 let mut connector = HttpConnector::new();
                 connector.set_connect_timeout(Some(config.limits.upstream_connect_timeout));
-                UpstreamClient::Tcp(builder().build(connector))
+                UpstreamClient::Tcp(builder().build(StallConnector::new(connector, stall)))
             }
             Upstream::Unix(path) => {
                 let connector =
                     UnixConnector::new(path.clone(), config.limits.upstream_connect_timeout);
-                UpstreamClient::Unix(builder().build(connector))
+                UpstreamClient::Unix(builder().build(StallConnector::new(connector, stall)))
             }
         };
         let max_upstream_requests = config.limits.max_upstream_requests;

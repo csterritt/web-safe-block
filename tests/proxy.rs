@@ -180,7 +180,7 @@ async fn upstream_response_header_buf_limit() {
             .header(header::COOKIE, format!("wsb_session={token}"))
     };
 
-    // ~100 KiB header does not fit the 64 KiB upstream buffer → 502.
+    // 1 MiB header does not fit the 64 KiB upstream buffer → 502.
     let resp = get("/big").send().await.unwrap();
     assert_eq!(resp.status(), 502);
     // The pool survives: a plain request still gets through.
@@ -322,7 +322,7 @@ async fn connect_requests_get_501() {
 /// An upstream that stalls mid-body is cut off by the idle body timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn stalled_upstream_body_times_out() {
-    let upstream = spawn_stalled_upstream().await.unwrap();
+    let (upstream, ..) = spawn_stalled_upstream().await.unwrap();
     let limits = Limits {
         upstream_body_idle_timeout: Duration::from_secs(1),
         ..Limits::default()
@@ -354,7 +354,7 @@ async fn stalled_upstream_body_times_out() {
 /// Only `max_upstream_requests` requests are in flight upstream at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn upstream_permit_caps_concurrency() {
-    let upstream = spawn_stalled_upstream().await.unwrap();
+    let (upstream, served) = spawn_stalled_upstream().await.unwrap();
     let limits = Limits {
         max_upstream_requests: 1,
         upstream_body_idle_timeout: Duration::from_secs(1),
@@ -377,8 +377,19 @@ async fn upstream_permit_caps_concurrency() {
         assert_eq!(resp.status(), 200);
         assert!(resp.bytes().await.is_err());
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
+    // Wait until the upstream has seen the first request's headers —
+    // from that point it holds the sole permit until its body times out.
+    // Polling /bar would race for the permit itself, so the readiness
+    // signal is the upstream's own request counter.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while served.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stalled request never reached the upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // A second request finds no permit — 503, not a wait.
     let resp = client
         .get(format!("{base}/bar"))
         .header(header::COOKIE, format!("wsb_session={token}"))
@@ -643,6 +654,18 @@ async fn robots_txt() {
     assert_eq!(counts["unauth_non_root"], 0);
     let kinds: Vec<serde_json::Value> = (0..3).map(|_| m.event()["kind"].clone()).collect();
     assert_eq!(kinds, ["robots", "login_succeeded", "robots"], "{kinds:?}");
+
+    // A non-GET on /robots.txt is a 405, marked no-store like the other
+    // gate answers, naming GET/HEAD in Allow.
+    let resp = client
+        .post(format!("{base}/robots.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    let h = resp.headers();
+    assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(h.get(header::ALLOW).unwrap(), "GET, HEAD");
 }
 
 #[tokio::test]
@@ -686,6 +709,7 @@ async fn shutdown_drains_with_deadline() {
         Limits::default(),
         &db,
         None,
+        false,
         Arc::new(tokio::sync::Mutex::new(())),
         async move {
             let _ = rx.await;
@@ -710,6 +734,7 @@ async fn shutdown_drains_with_deadline() {
         limits,
         &db,
         None,
+        false,
         Arc::new(tokio::sync::Mutex::new(())),
         async move {
             let _ = rx.await;
@@ -866,7 +891,7 @@ async fn host_header_validated() {
 
 /// Client-supplied forwarding headers are stripped; only the gate's own
 /// X-Forwarded-* stamps reach upstream, and a duplicated CF-Connecting-IP
-/// fails closed to the peer address. Runs without an edge pass phrase file, so
+/// fails closed to the peer address. Runs without an edge secret file, so
 /// believing a loopback client's CF-Connecting-IP here is the documented
 /// no-file loopback-trust contract (see edge_secret_gates_and_trusts_cf_ip).
 #[tokio::test]
@@ -1003,11 +1028,11 @@ async fn reserved_paths_never_forwarded() {
 }
 
 /// (a) S1: a buffering upstream + stalled upload → the upload idle
-/// timeout aborts it (502), upstream sees EOF, the client connection is
-/// closed, the permit is freed, and bytes written after the 502 never
+/// timeout aborts it (408), upstream sees EOF, the client connection is
+/// closed, the permit is freed, and bytes written after the 408 never
 /// reach upstream.
 #[tokio::test]
-async fn stalled_upload_502_closes_both_sides() {
+async fn stalled_upload_408_closes_both_sides() {
     use tokio::io::AsyncWriteExt;
     let (upstream, ulog) = spawn_probe_upstream(ProbeUp::DrainThenReply).await;
     let limits = Limits {
@@ -1030,11 +1055,11 @@ async fn stalled_upload_502_closes_both_sides() {
 
     let (resp, eof, ms) = read_to_end(&mut rd, Duration::from_secs(2)).await;
     let text = String::from_utf8_lossy(&resp).to_string();
-    assert!(text.contains("502"), "no 502 in: {text}");
+    assert!(text.contains("408"), "no 408 in: {text}");
     assert!(eof, "client connection was not closed");
     assert!(ms < 2000, "response took {ms}ms");
 
-    // Bytes written after the 502 may be accepted by TCP but must never
+    // Bytes written after the 408 may be accepted by TCP but must never
     // reach the upstream.
     let _ = wr.write_all(&[b'y'; 100]).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1045,7 +1070,7 @@ async fn stalled_upload_502_closes_both_sides() {
     );
     assert!(
         !log.iter().any(|l| l.contains("total 110")),
-        "post-504 bytes reached upstream: {log:?}"
+        "post-408 bytes reached upstream: {log:?}"
     );
     drop(log);
 
@@ -1060,7 +1085,8 @@ async fn stalled_upload_502_closes_both_sides() {
 }
 
 /// A client upload that stalls mid-body hits upstream_body_idle_timeout:
-/// the exchange aborts and the upstream sees its body read end in error.
+/// the exchange aborts with a 408 and the upstream sees its body read
+/// end in error.
 #[tokio::test]
 async fn stalled_upload_idle_timeout() {
     use tokio::io::AsyncWriteExt;
@@ -1085,6 +1111,7 @@ async fn stalled_upload_idle_timeout() {
     // though the total response timeout is far away.
     let (resp, _, ms) = read_to_end(&mut rd, Duration::from_secs(4)).await;
     let text = String::from_utf8_lossy(&resp).to_string();
+    assert!(text.contains("408"), "no 408 in: {text}");
     assert!(ms < 3000, "upload never timed out ({ms}ms): {text}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     let log = ulog.lock().unwrap().clone();
@@ -1439,4 +1466,127 @@ async fn response_trailers_dropped() {
         !text.contains("wsb_session=x") && !text.contains("Set-Cookie"),
         "trailer leaked: {text}"
     );
+}
+
+/// An upstream that stops draining a large upload is cut off by
+/// `upstream_write_stall_timeout` (no exchange deadline configured): the
+/// request fails promptly and the upstream permit is released.
+#[tokio::test(flavor = "multi_thread")]
+async fn upstream_stall_on_upload_times_out() {
+    let (upstream, _ulog) = spawn_probe_upstream(ProbeUp::Hold).await;
+    let limits = Limits {
+        max_upstream_requests: 1,
+        upstream_write_stall_timeout: Duration::from_millis(400),
+        upstream_response_timeout: Duration::from_secs(30),
+        upstream_body_idle_timeout: Duration::from_secs(30),
+        upstream_exchange_max: None,
+        ..Limits::default()
+    };
+    let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    // 8 MiB far exceeds the socket buffers: once the upstream stops
+    // reading, the write to it stalls.
+    let start = std::time::Instant::now();
+    let resp = client
+        .post(format!("{base}/big"))
+        .header(header::COOKIE, format!("wsb_session={token}"))
+        .body(vec![b'x'; 8 * 1024 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "stalled upstream write never timed out: {:?}",
+        start.elapsed()
+    );
+
+    // The permit is free again: a GET (which the upstream answers)
+    // gets through on the sole permit.
+    let resp = client
+        .get(format!("{base}/ok"))
+        .header(header::COOKIE, format!("wsb_session={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+/// The shared exchange deadline firing mid-upload ends the request with
+/// a 504 right away — the response-header wait never begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn exchange_max_during_upload_504s() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (upstream, _ulog) = spawn_probe_upstream(ProbeUp::Never).await;
+    let limits = Limits {
+        upstream_exchange_max: Some(Duration::from_millis(400)),
+        upstream_response_timeout: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let proxy = spawn_proxy_full(&upstream, 100, limits).await.0;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    wr.write_all(post_head(proxy, &token, "/up", 40).as_bytes())
+        .await
+        .unwrap();
+    // Upload still in progress well past the 400ms exchange deadline.
+    let writer = tokio::spawn(async move {
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if wr.write_all(b"x").await.is_err() {
+                break;
+            }
+        }
+    });
+    let start = std::time::Instant::now();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    while find_bytes(&buf, b"\r\n\r\n").is_none() {
+        match tokio::time::timeout(Duration::from_secs(3), rd.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(k)) => buf.extend_from_slice(&tmp[..k]),
+            Err(_) => panic!("no response within 3s"),
+        }
+    }
+    writer.abort();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    assert!(text.contains("504"), "no 504 in: {text}");
+    assert!(
+        start.elapsed() < Duration::from_millis(2500),
+        "504 took {:?} — the header wait ran after the deadline",
+        start.elapsed()
+    );
+}
+
+/// An authenticated `OPTIONS *` cannot be rewritten into an upstream
+/// URI: it is answered 400, not 502, and nothing is forwarded.
+#[tokio::test]
+async fn options_star_gets_400() {
+    use tokio::io::AsyncWriteExt;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream = spawn_upstream(hits.clone()).await;
+    let proxy = spawn_proxy(&upstream).await;
+    let base = format!("http://{proxy}");
+    let client = client();
+    let token = login_token(&client, &base).await;
+
+    let s = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    let (mut rd, mut wr) = s.into_split();
+    wr.write_all(
+        format!("OPTIONS * HTTP/1.1\r\nHost: {proxy}\r\nCookie: wsb_session={token}\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let (resp, _, _) = read_to_end(&mut rd, Duration::from_secs(2)).await;
+    let text = String::from_utf8_lossy(&resp).to_string();
+    assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

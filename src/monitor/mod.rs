@@ -7,7 +7,8 @@
 //! Request handlers push [`Event`]s into a bounded [`EventQueue`] without
 //! blocking. A listener thread accepts monitor clients — a loopback TCP
 //! port or a unix socket — and serves each on its own thread. When
-//! [`MonitorAuth`] is configured (required for TCP, optional for unix) the
+//! [`MonitorAuth`](crate::monitor_auth::MonitorAuth) is configured
+//! (required for TCP, optional for unix) the
 //! client must first send its pass phrase on one line inside the auth
 //! timeout; a failure budget caps failed attempts across all connections
 //! and slow or junk lines count against it too. At most one monitor may be
@@ -25,8 +26,8 @@
 //! per write; events are marked consumed only once written and are
 //! re-reported if the connection drops unacknowledged. When the queue is
 //! full the oldest events are overwritten — counted as `dropped` for a
-//! connected monitor, `dropped_unseen` otherwise. [`DailyCounts`] keeps
-//! the day's per-kind counters in memory only.
+//! connected monitor, `dropped_unseen` otherwise. The day's per-kind
+//! counters live in memory only (`daily::DailyCounts`).
 
 mod conn;
 mod daily;
@@ -163,11 +164,21 @@ impl MonitorListener {
     }
 
     /// Put the listener into nonblocking mode so the accept loop can poll
-    /// its shutdown flag. Accepted streams do not inherit the flag.
+    /// its fd alongside the shutdown wake pipe. Accepted streams do not
+    /// inherit the flag.
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         match self {
             MonitorListener::Tcp(l) => l.set_nonblocking(nonblocking),
             MonitorListener::Unix(l) => l.listener.set_nonblocking(nonblocking),
+        }
+    }
+
+    /// The pollable listener fd.
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        match self {
+            MonitorListener::Tcp(l) => l.as_raw_fd(),
+            MonitorListener::Unix(l) => l.listener.as_raw_fd(),
         }
     }
 
@@ -188,6 +199,10 @@ trait MonitorStream: Read + Write + Send + 'static {
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()>;
+    /// A second handle to the same connection, registered for the
+    /// shutdown-time `shutdown(Both)` that cuts blocked I/O short.
+    fn try_clone(&self) -> io::Result<Box<dyn MonitorStream>>;
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()>;
 }
 
 impl MonitorStream for TcpStream {
@@ -202,6 +217,12 @@ impl MonitorStream for TcpStream {
     }
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         TcpStream::set_write_timeout(self, dur)
+    }
+    fn try_clone(&self) -> io::Result<Box<dyn MonitorStream>> {
+        TcpStream::try_clone(self).map(|s| Box::new(s) as _)
+    }
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        TcpStream::shutdown(self, how)
     }
 }
 
@@ -218,12 +239,18 @@ impl MonitorStream for UnixStream {
     fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         UnixStream::set_write_timeout(self, dur)
     }
+    fn try_clone(&self) -> io::Result<Box<dyn MonitorStream>> {
+        UnixStream::try_clone(self).map(|s| Box::new(s) as _)
+    }
+    fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        UnixStream::shutdown(self, how)
+    }
 }
 
 /// Keeps a bound unix monitor socket exclusively owned: it holds the flock
 /// on the socket's lock directory and, on drop (orderly shutdown), unlinks
 /// the published socket if it is still ours and removes the lock directory.
-/// A no-op for TCP (and off Unix).
+/// A no-op for TCP.
 #[derive(Debug)]
 pub struct MonitorGuard {
     _unix: Option<unix::UnixMonitorGuard>,

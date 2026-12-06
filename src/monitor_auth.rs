@@ -132,7 +132,7 @@ impl std::fmt::Debug for MonitorAuth {
 /// Hash `phrase` and atomically write the monitor's PHC file (0600)
 /// with a rename onto `path`.
 pub fn write_passphrase_file(path: &Path, phrase: &str) -> Result<(), String> {
-    crate::passphrase_file::write_monitor_file(path, phrase, "monitor")
+    crate::passphrase_file::write_monitor_file(path, phrase)
 }
 
 #[cfg(test)]
@@ -200,6 +200,13 @@ mod tests {
             (PHC.replace("p=1", "p=9"), "valid argon2id PHC"),
             // The wrong algorithm.
             (PHC.replace("argon2id", "argon2i"), "valid argon2id PHC"),
+            // A version other than v=19 is rejected at startup.
+            (PHC.replace("v=19", "v=99"), "valid argon2id PHC"),
+            // Salt/hash output below the PHC minimums.
+            (
+                "$argon2id$v=19$m=12288,t=3,p=1$AA$AA".into(),
+                "valid argon2id PHC",
+            ),
             ("".into(), "empty"),
             ("\n".into(), "empty"),
         ] {

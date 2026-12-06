@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::handler::Handler;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use zeroize::Zeroize;
 
 use crate::auth::{login, login_redirect, logout, logout_page};
 use crate::edge_auth::EdgeTrust;
@@ -29,14 +30,14 @@ use crate::util::{
     valid_host,
 };
 
-/// Login form size cap; enforced both by the body limit and by
-/// `login_body_deadline` while it buffers the body.
+/// Login form size cap; enforced by `login_body_deadline` while it
+/// buffers the body.
 const LOGIN_BODY_LIMIT: usize = 4096;
 
 /// Build the public-facing router. Every request is reported to `events`.
 /// Loads the persisted sessions before serving; errors if users.db cannot
 /// be read. Must be called inside a Tokio runtime: it spawns a background
-/// purge task that lives for the life of that runtime.
+/// purge task that exits once the router and its state are dropped.
 pub fn build_router(config: Config, events: Arc<EventQueue>) -> Result<Router, String> {
     let state = AppState::new(config, events);
     {
@@ -47,16 +48,27 @@ pub fn build_router(config: Config, events: Arc<EventQueue>) -> Result<Router, S
     Ok(Router::new()
         .route(
             LOGIN_PATH,
-            get(login_redirect)
-                .post(login.layer(middleware::from_fn_with_state(
-                    state.config.limits.request_body_timeout,
-                    login_body_deadline,
-                )))
-                .layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
+            get(login_redirect).post(login.layer(middleware::from_fn_with_state(
+                state.config.limits.request_body_timeout,
+                login_body_deadline,
+            ))),
         )
         .route(LOGOUT_PATH, get(logout_page).post(logout))
         // Answered by the gate for everyone; never forwarded upstream.
-        .route("/robots.txt", get(robots))
+        .route(
+            "/robots.txt",
+            // Any other method is not a crawler; give the 405 a
+            // Cache-Control like every other gate answer.
+            get(robots).fallback(|| async {
+                (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    [
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::ALLOW, "GET, HEAD"),
+                    ],
+                )
+            }),
+        )
         .fallback(proxy_or_login)
         // Inside record_event so a rejected request is still reported.
         // The edge secret is checked before the Host is validated: a
@@ -128,8 +140,16 @@ async fn login_body_deadline(State(limit): State<Duration>, req: Request, next: 
     let (parts, body) = req.into_parts();
     match tokio::time::timeout(limit, axum::body::to_bytes(body, LOGIN_BODY_LIMIT)).await {
         Ok(Ok(bytes)) => {
-            next.run(Request::from_parts(parts, Body::from(bytes)))
-                .await
+            let resp = next
+                .run(Request::from_parts(parts, Body::from(bytes.clone())))
+                .await;
+            // Best-effort scrub of the buffered login form: try_into_mut
+            // succeeds only once the handler's body copy is dropped and
+            // this is the sole reference.
+            if let Ok(mut raw) = bytes.try_into_mut() {
+                raw.zeroize();
+            }
+            resp
         }
         Ok(Err(e)) => {
             let e = e.into_inner();
@@ -213,10 +233,10 @@ async fn record_event(State(state): State<AppState>, mut req: Request, next: Nex
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
-    // Provisionally the peer: the edge check below may prove that
-    // CF-Connecting-IP is honest, but a client cancelled during that check
-    // must still leave a complete event behind.
-    let ip = client_key(req.headers(), peer, false);
+    // The edge check decides whose address claims are trusted; the ip is
+    // computed once, with that trust.
+    let edge = edge_trust(&state, &mut req);
+    let ip = client_key(req.headers(), peer, edge.trusted);
     let (method, m1) = truncate_at(req.method().as_str(), 32);
     // The query string is never recorded (it can carry tokens and reset
     // codes); a bare '?' marks only that a query was present.
@@ -258,11 +278,9 @@ async fn record_event(State(state): State<AppState>, mut req: Request, next: Nex
     });
     req.extensions_mut()
         .insert(EventSlot(Arc::downgrade(&pending)));
-    let edge = edge_trust(&state, &mut req);
-    if edge.trusted {
-        let ip = client_key(req.headers(), peer, true);
-        pending.ev.lock_or_recover().ip = ip;
-    }
+    // Share the is_reserved_path result with proxy_or_login: the
+    // (allocating) check runs once per request.
+    req.extensions_mut().insert(WsbPath(wsb_path));
     let mut resp = next.run(req).await;
     // Axum's own rejections (400/405/413/415/422) carry no Cache-Control;
     // gate answers must never be stored.
@@ -301,6 +319,11 @@ async fn robots() -> Response {
     with_outcome(resp, EventKind::Robots, None)
 }
 
+/// A once-per-request copy of `is_reserved_path`, recorded by
+/// record_event and read by proxy_or_login instead of recomputing it.
+#[derive(Clone, Copy)]
+pub(crate) struct WsbPath(pub(crate) bool);
+
 /// Attach what a request did so `record_event` can report it.
 pub(crate) fn with_outcome(mut resp: Response, kind: EventKind, user: Option<String>) -> Response {
     resp.extensions_mut().insert(Outcome { kind, user });
@@ -311,6 +334,13 @@ fn spawn_purger(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(state.config.limits.purge_interval).await;
+            // Exit when only the purger still holds the config: the router
+            // — and with it every AppState clone — has been dropped, so a
+            // leaked Arc would otherwise keep the task alive forever.
+            // Config Arcs are held only inside AppState.
+            if Arc::strong_count(&state.config) == 1 {
+                break;
+            }
             // Reloading drops expired rows and picks up changes made by other
             // processes (a remove-user deletes the user's sessions). Held
             // under session_writes so reloads and session writes stay ordered;
@@ -339,4 +369,34 @@ fn spawn_purger(state: AppState) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The purger must not outlive the router's state: once it is the
+    /// last holder of the config Arc, it exits and frees everything.
+    #[tokio::test]
+    async fn purger_exits_with_the_last_reference() {
+        let (_dir, mut state) = crate::test_support::state_with_alice(Duration::ZERO);
+        // A fast interval so the check runs promptly.
+        state.config = Arc::new(Config {
+            limits: crate::state::Limits {
+                purge_interval: Duration::from_millis(20),
+                ..crate::state::Limits::default()
+            },
+            ..Config::clone(&state.config)
+        });
+        let weak = Arc::downgrade(&state.config);
+        spawn_purger(state.clone());
+        drop(state);
+        for _ in 0..200 {
+            if weak.upgrade().is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("purger is still alive after the last AppState was dropped");
+    }
 }

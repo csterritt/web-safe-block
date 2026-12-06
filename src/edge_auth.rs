@@ -16,15 +16,15 @@
 //! monitor pass phrases are operator-chosen, so those keep Argon2id.)
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
 
 use axum::http::HeaderMap;
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::util::{EDGE_AUTH_HEADER, LockExt, to_hex};
+use crate::util::{EDGE_AUTH_HEADER, to_hex};
 
 /// File name of the edge secret digest, resolved against the config
 /// file's directory like `users_db`.
@@ -58,6 +58,16 @@ fn digest_hex(token: &str) -> String {
     to_hex(&Sha256::digest(token.as_bytes()))
 }
 
+/// The SHA-256 of a candidate header value, hashed chunk-wise so no
+/// allocation is needed for the whitespace-stripped form.
+fn token_digest(header_value: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for chunk in header_value.split_ascii_whitespace() {
+        h.update(chunk.as_bytes());
+    }
+    h.finalize().into()
+}
+
 /// The request's edge-authentication outcome, computed once per request by
 /// the outer middleware and carried in request extensions for the rest of
 /// the router.
@@ -87,42 +97,53 @@ impl EdgeTrust {
     }
 }
 
-/// Lazily loaded edge-secret state. Loading happens once, synchronously,
-/// on the first request: a tiny local file read is negligible next to
-/// request handling, and the result is cached for the life of the process.
+/// Edge-secret state, loaded and validated once at startup. `Disabled`
+/// means no file was found: the pre-edge-secret loopback-peer rule
+/// applies. Changes to the file take effect only after a restart.
 #[derive(Clone)]
 pub struct EdgeAuth {
-    inner: Arc<Inner>,
-}
-
-struct Inner {
-    path: PathBuf,
-    state: Mutex<State>,
+    state: Arc<State>,
 }
 
 enum State {
-    Unloaded,
     /// No file: the pre-edge-secret loopback-peer rule applies.
     Disabled,
     Enabled {
-        digest: String,
+        digest: [u8; 32],
     },
-    /// An unreadable or malformed file fails closed for the life of the
-    /// process (the operator restarts after fixing it).
-    Invalid,
 }
 
 impl EdgeAuth {
-    /// Create a lazy checker for `path`. Nothing is read until the first
-    /// request; the result (present, absent, or invalid) is then cached for
-    /// the life of the process.
-    pub fn new(path: PathBuf) -> EdgeAuth {
-        EdgeAuth {
-            inner: Arc::new(Inner {
-                path,
-                state: Mutex::new(State::Unloaded),
-            }),
-        }
+    /// Load and validate `path`. A missing file disables edge
+    /// authentication — unless it is a dangling symlink, which is never
+    /// silently treated as absent. Any other read error, or a malformed
+    /// file, is a startup error.
+    pub fn load(path: &Path) -> Result<EdgeAuth, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(path).is_ok() {
+                    return Err(format!("{} is a dangling symlink", path.display()));
+                }
+                return Ok(EdgeAuth {
+                    state: Arc::new(State::Disabled),
+                });
+            }
+            Err(e) => {
+                return Err(format!("cannot read {}: {e}", path.display()));
+            }
+        };
+        crate::users::warn_if_files_exposed(&[path.to_path_buf()]);
+        let digest = parse_digest(&text).map_err(|m| format!("invalid {}: {m}", path.display()))?;
+        Ok(EdgeAuth {
+            state: Arc::new(State::Enabled { digest }),
+        })
+    }
+
+    /// Whether an edge secret is in force (a mismatch is a 403 rather
+    /// than a fall-back to the peer address).
+    pub fn is_enabled(&self) -> bool {
+        matches!(*self.state, State::Enabled { .. })
     }
 
     /// Authenticate the edge header and derive whether CF-Connecting-IP may
@@ -131,20 +152,12 @@ impl EdgeAuth {
     /// fast for right and wrong values alike, so attackers cannot make the
     /// server pay a password-hashing cost per guess.
     pub(crate) fn check(&self, headers: &HeaderMap, peer: Option<SocketAddr>) -> EdgeTrust {
-        let candidate = single_header(headers).map(canonical_token);
-        let loopback = peer.is_some_and(|p| p.ip().to_canonical().is_loopback());
-        let mut state = self.inner.state.lock_or_recover();
-        if matches!(&*state, State::Unloaded) {
-            *state = load_state(&self.inner.path);
-        }
-        match &*state {
-            State::Unloaded => unreachable!(),
-            State::Disabled => EdgeTrust::disabled(loopback),
-            State::Invalid => EdgeTrust::enabled(false),
+        match &*self.state {
+            State::Disabled => {
+                EdgeTrust::disabled(peer.is_some_and(|p| p.ip().to_canonical().is_loopback()))
+            }
             State::Enabled { digest } => EdgeTrust::enabled(
-                candidate
-                    .as_deref()
-                    .is_some_and(|c| bool::from(digest_hex(c).as_bytes().ct_eq(digest.as_bytes()))),
+                single_header(headers).is_some_and(|v| bool::from(token_digest(v).ct_eq(digest))),
             ),
         }
     }
@@ -161,46 +174,31 @@ fn single_header(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
-fn load_state(path: &Path) -> State {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return State::Disabled,
-        Err(e) => {
-            crate::util::log_err(&format!(
-                "web-safe-block: cannot read edge secret file {}: {e}; edge authentication is failing closed",
-                path.display()
-            ));
-            return State::Invalid;
-        }
-    };
-    crate::users::warn_if_files_exposed(&[path.to_path_buf()]);
-    match parse_digest(&text) {
-        Ok(digest) => State::Enabled { digest },
-        Err(m) => {
-            crate::util::log_err(&format!(
-                "web-safe-block: invalid edge secret file {}: {m}; edge authentication is failing closed",
-                path.display()
-            ));
-            State::Invalid
-        }
-    }
-}
-
-/// Parse `sha256:<64 lowercase hex chars>` into the digest hex string.
-fn parse_digest(text: &str) -> Result<String, String> {
+/// Parse `sha256:<64 lowercase hex chars>` into the 32-byte digest.
+fn parse_digest(text: &str) -> Result<[u8; 32], String> {
     let line = crate::passphrase_file::single_line(text)?;
     let Some(hex) = line.strip_prefix(PREFIX) else {
         return Err(format!("expected {PREFIX}<64 lowercase hex chars>"));
     };
-    let lowercase_hex = |s: &str| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
     };
-    if !lowercase_hex(hex) {
+    let hex = hex.as_bytes();
+    if hex.len() != 64 {
         return Err(format!("expected {PREFIX}<64 lowercase hex chars>"));
     }
-    Ok(hex.to_string())
+    let mut digest = [0u8; 32];
+    for (i, b) in digest.iter_mut().enumerate() {
+        match (nibble(hex[2 * i]), nibble(hex[2 * i + 1])) {
+            (Some(hi), Some(lo)) => *b = hi << 4 | lo,
+            _ => return Err(format!("expected {PREFIX}<64 lowercase hex chars>")),
+        }
+    }
+    Ok(digest)
 }
 
 /// Write the `sha256:<digest>` file for `secret` atomically (0600) with a
@@ -213,6 +211,8 @@ pub fn write_secret_file(path: &Path, secret: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
     use axum::http::HeaderValue;
 
     fn temp_dir() -> crate::test_support::TempDir {
@@ -263,7 +263,10 @@ mod tests {
     #[test]
     fn parse_digest_cases() {
         let digest = "a".repeat(64);
-        assert_eq!(parse_digest(&format!("sha256:{digest}\n")).unwrap(), digest);
+        assert_eq!(
+            parse_digest(&format!("sha256:{digest}\n")).unwrap(),
+            [0xaa; 32]
+        );
         for bad in [
             "",
             "\n",
@@ -281,7 +284,7 @@ mod tests {
     #[test]
     fn missing_file_uses_loopback_rule() {
         let dir = temp_dir();
-        let auth = EdgeAuth::new(dir.join(EDGE_SECRET_FILE));
+        let auth = EdgeAuth::load(&dir.join(EDGE_SECRET_FILE)).unwrap();
         let loopback: SocketAddr = "127.0.0.1:1234".parse().unwrap();
         let public: SocketAddr = "9.9.9.9:1234".parse().unwrap();
         let h = header("anything");
@@ -293,7 +296,7 @@ mod tests {
     fn correct_header_is_required() {
         let dir = temp_dir();
         secret_file(&dir, SECRET);
-        let auth = EdgeAuth::new(dir.join(EDGE_SECRET_FILE));
+        let auth = EdgeAuth::load(&dir.join(EDGE_SECRET_FILE)).unwrap();
         let public: SocketAddr = "9.9.9.9:1234".parse().unwrap();
         let wrong = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
@@ -322,13 +325,13 @@ mod tests {
 
     #[test]
     fn wrong_headers_are_cheap_and_do_not_starve() {
-        // Regression test for the edge-auth bootstrap starvation finding:
-        // wrong guesses must not serialize behind a password hash. A flood
-        // of wrong headers is verified in a small fraction of the time one
-        // Argon2 run would take — there is no password hash at all.
+        // Wrong guesses must not serialize behind a password hash. A
+        // flood of wrong headers is verified in a small fraction of the
+        // time one Argon2 run would take — there is no hash at all, only
+        // SHA-256 plus a constant-time compare.
         let dir = temp_dir();
         secret_file(&dir, SECRET);
-        let auth = EdgeAuth::new(dir.join(EDGE_SECRET_FILE));
+        let auth = EdgeAuth::load(&dir.join(EDGE_SECRET_FILE)).unwrap();
         let public: SocketAddr = "9.9.9.9:1234".parse().unwrap();
         let start = std::time::Instant::now();
         for i in 0..1000u32 {
@@ -351,7 +354,7 @@ mod tests {
     fn duplicate_headers_never_match() {
         let dir = temp_dir();
         secret_file(&dir, SECRET);
-        let auth = EdgeAuth::new(dir.join(EDGE_SECRET_FILE));
+        let auth = EdgeAuth::load(&dir.join(EDGE_SECRET_FILE)).unwrap();
         let mut h = HeaderMap::new();
         let v = HeaderValue::from_str(SECRET).unwrap();
         h.append(EDGE_AUTH_HEADER, v.clone());
@@ -363,14 +366,39 @@ mod tests {
     }
 
     #[test]
-    fn malformed_file_fails_closed() {
+    fn load_rejects_malformed_and_dangling_files() {
         let dir = temp_dir();
+        // A malformed file is a startup error.
         let path = dir.join(EDGE_SECRET_FILE);
         std::fs::write(&path, "not-a-hash\n").unwrap();
-        let auth = EdgeAuth::new(path);
-        assert_eq!(
-            auth.check(&header(SECRET), Some("127.0.0.1:1".parse().unwrap())),
-            EdgeTrust::enabled(false)
+        let err = EdgeAuth::load(&path).err().unwrap();
+        assert!(err.contains("invalid"), "{err}");
+
+        // A dangling symlink is a startup error, not a missing file.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.join("no-such-target"), &path).unwrap();
+        let err = EdgeAuth::load(&path).err().unwrap();
+        assert!(err.contains("dangling symlink"), "{err}");
+
+        // A genuinely missing file disables edge auth.
+        std::fs::remove_file(&path).unwrap();
+        let auth = EdgeAuth::load(&path).unwrap();
+        assert!(!auth.is_enabled());
+    }
+
+    #[test]
+    fn is_enabled_reflects_file_presence() {
+        let dir = temp_dir();
+        assert!(
+            !EdgeAuth::load(&dir.join(EDGE_SECRET_FILE))
+                .unwrap()
+                .is_enabled()
+        );
+        secret_file(&dir, SECRET);
+        assert!(
+            EdgeAuth::load(&dir.join(EDGE_SECRET_FILE))
+                .unwrap()
+                .is_enabled()
         );
     }
 }

@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use web_safe_block::monitor::{self, EventQueue, MonitorAddr};
@@ -36,6 +37,10 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    // CLI warnings stay untimestamped; serve keeps the log-line prefix.
+    if command != "serve" {
+        web_safe_block::set_plain_warnings(true);
+    }
     match (command.as_str(), name.as_deref()) {
         ("write-config", None) => write_config(&config_path),
         ("add-user", None) => with_settings(&config_path, add_user),
@@ -193,10 +198,20 @@ fn read_line_from(r: &mut impl std::io::Read) -> Result<zeroize::Zeroizing<Strin
 }
 
 fn set_monitor_passphrase(settings: Settings) -> ExitCode {
-    let phrase = match read_stdin_line() {
+    let phrase = match read_monitor_phrase("monitor pass phrase: ") {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
+    // A typo at an interactive prompt would lock every monitor client
+    // out until noticed; make the operator type it twice. A piped
+    // phrase is taken as given.
+    if unsafe { libc::isatty(0) } != 0 {
+        match read_monitor_phrase("repeat monitor pass phrase: ") {
+            Ok(p) if *p == *phrase => {}
+            Ok(_) => return fail("pass phrases do not match"),
+            Err(e) => return fail(e),
+        }
+    }
     match web_safe_block::monitor_auth::write_passphrase_file(
         &settings.monitor_passphrase_path,
         &phrase,
@@ -257,13 +272,16 @@ fn stream_monitor(mut s: impl std::io::Read + std::io::Write) -> ExitCode {
     use std::io::{BufRead, BufReader, Write};
     let mut r = BufReader::new(&mut s);
     let mut line = String::new();
-    match r.read_line(&mut line) {
-        Ok(0) => return fail("monitor closed the connection"),
-        Ok(_) => {}
-        Err(e) => return fail(format!("cannot read from monitor: {e}")),
+    loop {
+        match r.read_line(&mut line) {
+            Ok(0) => return fail("monitor closed the connection"),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return fail(format!("cannot read from monitor: {e}")),
+        }
     }
     if line.trim_end() == "{\"kind\":\"auth_required\"}" {
-        let phrase = match read_monitor_phrase() {
+        let phrase = match read_monitor_phrase("monitor pass phrase: ") {
             Ok(p) => p,
             Err(e) => return fail(e),
         };
@@ -305,50 +323,143 @@ fn stream_monitor(mut s: impl std::io::Read + std::io::Write) -> ExitCode {
     }
 }
 
-/// The monitor pass phrase: prompted on stderr and read from the TTY
+/// A pass phrase prompted with `prompt` on stderr and read from the TTY
 /// with echo off when stdin is a terminal; read one line from stdin
 /// otherwise (piped scripts).
-fn read_monitor_phrase() -> Result<zeroize::Zeroizing<String>, String> {
+fn read_monitor_phrase(prompt: &str) -> Result<zeroize::Zeroizing<String>, String> {
     if unsafe { libc::isatty(0) } == 0 {
         return read_stdin_line();
     }
-    /// Restores the TTY's termios on drop (turns echo back on).
+    /// Restores the TTY's termios, then the previous signal handlers, on
+    /// drop (echo back on; no prompt handler stays installed).
     struct EchoOff(libc::termios);
     impl Drop for EchoOff {
         fn drop(&mut self) {
             unsafe {
                 libc::tcsetattr(0, libc::TCSANOW, &self.0);
             }
+            prompt_signals::restore();
         }
     }
     let mut t: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
         return Err("cannot read terminal settings".into());
     }
-    // Ctrl-C/SIGTERM terminate the process without running destructors, so
-    // the EchoOff drop guard below is not enough by itself: restore the
-    // original termios from a ctrlc handler thread (no async-signal-safety
-    // concerns) before exiting. Installed before echo is disabled so there
-    // is no unprotected window; the traditional Ctrl-C exit status is 130.
-    // This command prompts at most once per process, so the handler thread
-    // outliving the prompt is harmless.
-    let original = t;
-    let _ = ctrlc::set_handler(move || {
-        unsafe {
-            libc::tcsetattr(0, libc::TCSANOW, &original);
-        }
-        std::process::exit(130);
-    });
+    // Fatal signals terminate the process without running destructors, so
+    // while echo is off each of SIGINT/SIGTERM/SIGHUP/SIGQUIT gets a
+    // handler that restores the termios and re-raises under the saved
+    // disposition — the exit is unchanged (Ctrl-C still exits
+    // 128+SIGINT), only the terminal survives. Handlers are installed
+    // before echo is disabled, so there is no unprotected window, and the
+    // EchoOff guard restores them, so none outlives the prompt.
+    prompt_signals::install(&t);
     let mut no_echo = t;
     no_echo.c_lflag &= !libc::ECHO;
     if unsafe { libc::tcsetattr(0, libc::TCSANOW, &no_echo) } != 0 {
+        prompt_signals::restore();
         return Err("cannot disable terminal echo".into());
     }
     let _echo = EchoOff(t);
-    eprint!("monitor pass phrase: ");
+    eprint!("{prompt}");
     let phrase = read_stdin_line();
     eprintln!();
     phrase
+}
+
+/// Signal handling scoped to the pass-phrase prompt: while echo is off a
+/// fatal signal restores the TTY termios before dying with its previous
+/// disposition. The captured state lives in statics written before any
+/// handler is installed, and nothing stays installed after the prompt.
+mod prompt_signals {
+    use std::cell::UnsafeCell;
+
+    /// Signals intercepted while the prompt has echo off.
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+    /// A static cell shared with the signal handler. Values are written
+    /// before any handler is installed and only read by the handler (and
+    /// `restore`, after they can no longer run) — see `install`.
+    struct Slot<T>(UnsafeCell<T>);
+    unsafe impl<T> Sync for Slot<T> {}
+
+    /// The termios the handler restores; written before install, read
+    /// only by the handler afterwards.
+    static ORIG_TERMIOS: Slot<Option<libc::termios>> = Slot(UnsafeCell::new(None));
+
+    /// The previous disposition of each intercepted signal, indexed like
+    /// SIGNALS; None where no handler was installed (e.g. SIG_IGN).
+    static PREV: [Slot<Option<libc::sigaction>>; SIGNALS.len()] =
+        [const { Slot(UnsafeCell::new(None)) }; 4];
+
+    /// Restore the saved termios, put back the signal's previous
+    /// disposition and re-raise it: the signal is blocked inside the
+    /// handler, so it is delivered with the old disposition on return and
+    /// the process dies exactly as it would have without a handler.
+    ///
+    /// Async-signal safety: tcsetattr, sigaction and raise are all on the
+    /// POSIX async-signal-safe list, and the statics are only read here.
+    extern "C" fn handle(sig: libc::c_int) {
+        unsafe {
+            if let Some(t) = &*ORIG_TERMIOS.0.get() {
+                libc::tcsetattr(0, libc::TCSANOW, t);
+            }
+            // Never re-raise into this handler: with no saved disposition
+            // (restore() already ran for this signal), fall back to the
+            // default action.
+            let prev = SIGNALS
+                .iter()
+                .position(|&s| s == sig)
+                .and_then(|i| (*PREV[i].0.get()).as_ref());
+            match prev {
+                Some(prev) => libc::sigaction(sig, prev, std::ptr::null_mut()),
+                None => {
+                    libc::signal(sig, libc::SIG_DFL);
+                    0
+                }
+            };
+            libc::raise(sig);
+        }
+    }
+
+    /// Save `termios` and install the handler for each signal whose
+    /// current disposition is not SIG_IGN (an ignored signal needs no
+    /// restore). Async-signal safety: both slots are fully written
+    /// before any handler can run.
+    pub(super) fn install(termios: &libc::termios) {
+        unsafe {
+            *ORIG_TERMIOS.0.get() = Some(*termios);
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle as *const () as usize;
+            libc::sigemptyset(&raw mut sa.sa_mask);
+            for (i, &sig) in SIGNALS.iter().enumerate() {
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, std::ptr::null(), &raw mut prev) != 0 {
+                    continue;
+                }
+                if prev.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                if libc::sigaction(sig, &raw const sa, std::ptr::null_mut()) == 0 {
+                    *PREV[i].0.get() = Some(prev);
+                }
+            }
+        }
+    }
+
+    /// Put every captured disposition back, so no prompt handler stays
+    /// installed after the prompt.
+    pub(super) fn restore() {
+        unsafe {
+            for (i, &sig) in SIGNALS.iter().enumerate() {
+                // Put the disposition back before clearing the slot, so a
+                // signal arriving in between still finds it.
+                if let Some(prev) = *PREV[i].0.get() {
+                    libc::sigaction(sig, &raw const prev, std::ptr::null_mut());
+                    *PREV[i].0.get() = None;
+                }
+            }
+        }
+    }
 }
 
 /// ` -c <path>` for usage hints, or empty for the default config path.
@@ -366,6 +477,17 @@ fn serve_fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The exit status for `serve`: any failure — a serve error, or a clean
+/// shutdown that the monitor watchdog triggered — is nonzero so a
+/// `Restart=on-failure` supervisor brings the service back.
+fn serve_exit_code(result: std::io::Result<()>, monitor_failed: bool) -> ExitCode {
+    match result {
+        Err(e) => serve_fail(format!("server error: {e}")),
+        Ok(()) if monitor_failed => ExitCode::FAILURE,
+        Ok(()) => ExitCode::SUCCESS,
+    }
+}
+
 fn serve(settings: Settings, config_path: &Path) -> ExitCode {
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
@@ -376,7 +498,11 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
         settings.monitor_addr.clone(),
         settings.monitor_queue_len,
     );
-    if !settings.edge_secret_path.exists() {
+    let edge = match web_safe_block::edge_auth::EdgeAuth::load(&settings.edge_secret_path) {
+        Ok(e) => e,
+        Err(e) => return serve_fail(format!("edge secret file: {e}")),
+    };
+    if !edge.is_enabled() {
         web_safe_block::log_err(&format!(
             "web-safe-block: warning: no edge secret file at {}, so CF-Connecting-IP is trusted from any loopback peer: any local process (including the protected app) can choose the client IP used for the login rate limit, the monitor and X-Forwarded-For; create one with: web-safe-block{} generate-edge-secret",
             settings.edge_secret_path.display(),
@@ -398,7 +524,7 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
     // users DB, TCP bind, router, then bind_monitor (which also cleans up a
     // stale unix socket). The guard unlinks a unix socket on shutdown.
     let config = match UserStore::open(&settings.users_db) {
-        Ok(users) => web_safe_block::Config::new(&settings, users),
+        Ok(users) => web_safe_block::Config::new(&settings, users, edge),
         Err(e) => return serve_fail(e),
     };
     // A TCP monitor needs a pass phrase; a unix socket enforces it only
@@ -462,7 +588,9 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
         ));
         // The monitor is a core part of the service: if its accept thread
         // dies (fatal listener error or panic), shut down rather than run
-        // on silently without access reporting.
+        // on silently without access reporting — and exit nonzero so a
+        // supervisor restarts the service.
+        let monitor_failed = Arc::new(AtomicBool::new(false));
         let health = monitor.health();
         let watchdog = async move {
             loop {
@@ -475,18 +603,20 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
                 }
             }
         };
+        let failed = monitor_failed.clone();
         let shutdown = async move {
             tokio::select! {
                 () = shutdown_signal() => {}
                 msg = watchdog => {
+                    failed.store(true, Ordering::Relaxed);
                     web_safe_block::log_err(&format!("web-safe-block: {msg}; shutting down"));
                 }
             }
         };
-        let rc = match web_safe_block::serve(listener, router, limits, shutdown).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => serve_fail(format!("server error: {e}")),
-        };
+        let rc = serve_exit_code(
+            web_safe_block::serve(listener, router, limits, shutdown).await,
+            monitor_failed.load(Ordering::Relaxed),
+        );
         // Stop and join the monitor threads before unpublishing the socket.
         monitor.shutdown();
         drop(monitor_guard);
@@ -562,6 +692,17 @@ mod tests {
             parse_args(["-c".into(), bad, "serve".into()].into_iter()),
             Some((want, "serve".to_string(), None))
         );
+    }
+
+    #[test]
+    fn serve_exit_code_cases() {
+        let err = || std::io::Result::Err(std::io::Error::other("boom"));
+        assert_eq!(serve_exit_code(Ok(()), false), ExitCode::SUCCESS);
+        // A watchdog-triggered shutdown is a failure even though serve
+        // drained cleanly.
+        assert_eq!(serve_exit_code(Ok(()), true), ExitCode::FAILURE);
+        assert_eq!(serve_exit_code(err(), false), ExitCode::FAILURE);
+        assert_eq!(serve_exit_code(err(), true), ExitCode::FAILURE);
     }
 
     fn read_line(data: &[u8]) -> Result<String, String> {

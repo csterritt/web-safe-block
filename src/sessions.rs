@@ -406,9 +406,10 @@ mod tests {
             cookie_secure: secure,
             fail_delay: Duration::ZERO,
             limits,
-            edge_auth: crate::edge_auth::EdgeAuth::new(
-                dir.join(crate::edge_auth::EDGE_SECRET_FILE),
-            ),
+            edge_auth: crate::edge_auth::EdgeAuth::load(
+                &dir.join(crate::edge_auth::EDGE_SECRET_FILE),
+            )
+            .unwrap(),
             hash_slot,
         };
         AppState::new(

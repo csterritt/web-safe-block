@@ -127,8 +127,19 @@ async fn remove_user_invalidates_sessions() {
     assert!(users::remove_user(&conn, "alice").unwrap());
     drop(conn);
 
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    assert_eq!(token_status(&client, &base, &token).await, 401);
+    // The purge tick (200 ms) reloads sessions from the db; poll until
+    // the token stops resolving rather than sleeping a fixed interval.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if token_status(&client, &base, &token).await == 401 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "removed user's session stayed valid"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let conn = users::open_for_remove(&db).unwrap();
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))

@@ -13,6 +13,7 @@ mod proxy;
 mod rate_limit;
 mod server;
 mod sessions;
+mod stall_io;
 mod state;
 #[cfg(test)]
 mod test_support;
@@ -28,4 +29,4 @@ pub use app::build_router;
 pub use server::serve;
 pub use state::{Config, Limits};
 pub use upstream::Upstream;
-pub use util::{log_err, log_out};
+pub use util::{log_err, log_out, set_plain_warnings};

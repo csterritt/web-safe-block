@@ -103,13 +103,12 @@ pub(crate) fn parse_phc(text: &str) -> Result<String, String> {
     Ok(line.to_string())
 }
 
-/// Check the pass phrase's strength, hash it as a PHC string, and write
-/// the monitor file atomically. `label` is the pass phrase's name in
-/// errors ("monitor").
-pub(crate) fn write_monitor_file(path: &Path, phrase: &str, label: &str) -> Result<(), String> {
+/// Check the monitor pass phrase's strength, hash it as a PHC string,
+/// and write the file atomically.
+pub(crate) fn write_monitor_file(path: &Path, phrase: &str) -> Result<(), String> {
     let problem = users::phrase_strength_problem(phrase, users::MIN_MONITOR_PHRASE_CHARS);
     if let Some(p) = problem {
-        return Err(format!("{label} pass phrase {p}"));
+        return Err(format!("monitor pass phrase {p}"));
     }
     let phc = users::hash_phrase(phrase).map_err(|e| e.to_string())?;
     write_private_atomic(path, &format!("{phc}\n"))

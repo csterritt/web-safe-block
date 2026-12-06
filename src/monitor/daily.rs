@@ -5,11 +5,10 @@
 //! Per-day counters of security-relevant events, kept in memory only.
 
 use std::collections::VecDeque;
-use std::time::{Duration, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::util::rfc3339;
+use crate::util::{rfc3339_secs, ymd};
 
 use super::EventKind;
 
@@ -25,6 +24,9 @@ pub(crate) struct Counts {
     pub(crate) login_throttled: u64,
     pub(crate) login_busy: u64,
     pub(crate) forbidden: u64,
+    /// Requests rejected because the edge shared-secret header was
+    /// missing or wrong.
+    pub(crate) edge_auth_failed: u64,
     pub(crate) reserved: u64,
     pub(crate) other: u64,
     pub(crate) login_error: u64,
@@ -114,11 +116,18 @@ impl DailyCounts {
             EventKind::LoginThrottled => c.login_throttled += 1,
             EventKind::LoginBusy => c.login_busy += 1,
             EventKind::Forbidden => c.forbidden += 1,
+            EventKind::EdgeAuthFailed => c.edge_auth_failed += 1,
             EventKind::Reserved => c.reserved += 1,
             EventKind::Other => c.other += 1,
             EventKind::LoginError => c.login_error += 1,
             EventKind::LogoutError => c.logout_error += 1,
-            _ => {}
+            // No `_` arm: a new EventKind fails to compile here until it
+            // is counted or explicitly listed as uncounted.
+            EventKind::Proxied
+            | EventKind::Logout
+            | EventKind::LogoutPage
+            | EventKind::Upgrade
+            | EventKind::Robots => {}
         }
     }
 
@@ -147,8 +156,8 @@ impl DailyCounts {
         };
         DayReport {
             kind: "daily_counts",
-            day: rfc3339(UNIX_EPOCH + Duration::from_secs(day_start))[..10].to_string(),
-            since: rfc3339(UNIX_EPOCH + Duration::from_secs(since)),
+            day: ymd(day),
+            since: rfc3339_secs(since),
             r#final: day < today,
             counts: counts.clone(),
         }
@@ -195,6 +204,7 @@ mod tests {
             EventKind::LoginThrottled,
             EventKind::LoginBusy,
             EventKind::Forbidden,
+            EventKind::EdgeAuthFailed,
             EventKind::Reserved,
             EventKind::Other,
             EventKind::LoginError,
@@ -209,6 +219,7 @@ mod tests {
         assert_eq!(c.login_throttled, 1);
         assert_eq!(c.login_busy, 1);
         assert_eq!(c.forbidden, 1);
+        assert_eq!(c.edge_auth_failed, 1);
         assert_eq!(c.reserved, 1);
         assert_eq!(c.other, 1);
         assert_eq!(c.login_error, 1);
@@ -322,7 +333,7 @@ mod tests {
         let s = serde_json::to_string(&reports[0]).unwrap();
         assert_eq!(
             s,
-            "{\"kind\":\"daily_counts\",\"day\":\"2024-10-04\",\"since\":\"2024-10-04T01:00:00Z\",\"final\":true,\"counts\":{\"login_succeeded\":1,\"login_failed\":0,\"unauth_non_root\":0,\"rate_limited\":0,\"login_throttled\":0,\"login_busy\":0,\"forbidden\":0,\"reserved\":0,\"other\":0,\"login_error\":0,\"logout_error\":0,\"monitor_auth_failed\":0,\"dropped_unseen\":0}}"
+            "{\"kind\":\"daily_counts\",\"day\":\"2024-10-04\",\"since\":\"2024-10-04T01:00:00Z\",\"final\":true,\"counts\":{\"login_succeeded\":1,\"login_failed\":0,\"unauth_non_root\":0,\"rate_limited\":0,\"login_throttled\":0,\"login_busy\":0,\"forbidden\":0,\"edge_auth_failed\":0,\"reserved\":0,\"other\":0,\"login_error\":0,\"logout_error\":0,\"monitor_auth_failed\":0,\"dropped_unseen\":0}}"
         );
     }
 
@@ -364,12 +375,9 @@ mod tests {
         let reports = d.report(99 * DAY + 10);
         assert_eq!(reports.len(), 1);
         let r = &reports[0];
-        assert_eq!(
-            r.day,
-            rfc3339(UNIX_EPOCH + Duration::from_secs(99 * DAY))[..10]
-        );
+        assert_eq!(r.day, ymd(99));
         // `since` is day 99's midnight, not the (later) process start.
-        assert_eq!(r.since, rfc3339(UNIX_EPOCH + Duration::from_secs(99 * DAY)));
+        assert_eq!(r.since, rfc3339_secs(99 * DAY));
         assert!(!r.r#final);
         assert_eq!(r.counts.login_failed, 1);
         assert_eq!(r.counts.dropped_unseen, 1);

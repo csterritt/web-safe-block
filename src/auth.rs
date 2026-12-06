@@ -441,9 +441,21 @@ pub(crate) async fn logout(
     // Every live session is in the map before its cookie is ever sent, so
     // a syntactically valid token that is not there can never be a live
     // session: answer without taking session_writes or hitting the db.
+    // Expired entries count as absent — the same rule valid_session
+    // uses — and are dropped from the map lazily (no database write:
+    // the purger and load_sessions already skip their rows).
     {
-        let sessions = state.sessions.lock_or_recover();
-        if !hashes.iter().any(|h| sessions.contains_key(h)) {
+        let mut sessions = state.sessions.lock_or_recover();
+        let now = SystemTime::now();
+        let live = hashes.iter().any(|h| match sessions.get(h) {
+            Some(s) if s.expires > now => true,
+            Some(_) => {
+                sessions.remove(h);
+                false
+            }
+            None => false,
+        });
+        if !live {
             return done(None);
         }
     }
@@ -455,12 +467,21 @@ pub(crate) async fn logout(
     let gone = tokio::task::spawn_blocking(move || {
         let _writes = writes;
         // Only hashes the map actually holds can be live sessions; unknown
-        // values need no database write at all.
+        // values need no database write at all. Expired entries count as
+        // absent and are removed lazily, exactly as in the precheck.
         let (present, user) = {
-            let sessions = st.sessions.lock_or_recover();
+            let mut sessions = st.sessions.lock_or_recover();
+            let now = SystemTime::now();
             let present: Vec<String> = hashes
                 .iter()
-                .filter(|h| sessions.contains_key(*h))
+                .filter(|h| match sessions.get(*h) {
+                    Some(s) if s.expires > now => true,
+                    Some(_) => {
+                        sessions.remove(*h);
+                        false
+                    }
+                    None => false,
+                })
                 .cloned()
                 .collect();
             let user = present
@@ -530,7 +551,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::monitor::EventQueue;
+    use crate::monitor::{EventQueue, Outcome};
     use crate::test_support::state_with_alice;
 
     #[test]
@@ -1029,5 +1050,62 @@ mod tests {
         assert_eq!(batch[0].kind, EventKind::Logout);
         assert_eq!(batch[0].status, 303);
         assert_eq!(batch[0].user.as_deref(), Some("alice"));
+    }
+
+    /// A session still in the map but past its expiry counts as absent:
+    /// logout reports no user, removes the entry lazily, and issues no
+    /// database delete (the row is left for the purger).
+    #[tokio::test]
+    async fn logout_expired_session_reports_no_user() {
+        let (_dir, state) = state_with_alice(Duration::ZERO);
+        let events = state.events.clone();
+        let token = "e".repeat(64);
+        let cookie_string = hash_token(&token);
+        state
+            .config
+            .users
+            .save_session(
+                &StoredSession {
+                    cookie_string: cookie_string.clone(),
+                    user_name: "alice".into(),
+                    expires: SystemTime::now() - Duration::from_secs(1),
+                    created: unix_micros(),
+                },
+                &[],
+            )
+            .unwrap();
+        state.sessions.lock().unwrap().insert(
+            cookie_string.clone(),
+            Session {
+                expires: SystemTime::now() - Duration::from_secs(1),
+                user: "alice".into(),
+                created: 1,
+            },
+        );
+        let mut headers = same_origin();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("wsb_session={token}")).unwrap(),
+        );
+        let (slot, _pending) = pending_slot(&events);
+        let resp = logout(State(state.clone()), Some(Extension(slot)), headers).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        // The no-session path reports a logout with no user.
+        let outcome = resp.extensions().get::<Outcome>().unwrap();
+        assert_eq!(outcome.kind, EventKind::Logout);
+        assert_eq!(outcome.user, None);
+        // The stale entry was dropped from the map; the expired row was
+        // never deleted (load_sessions just filters it out).
+        assert!(!state.sessions.lock().unwrap().contains_key(&cookie_string));
+        assert!(
+            state
+                .config
+                .users
+                .load_sessions(SystemTime::now() - Duration::from_secs(3600))
+                .unwrap()
+                .iter()
+                .any(|s| s.cookie_string == cookie_string),
+            "expired row must not have been deleted"
+        );
     }
 }

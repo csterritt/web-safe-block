@@ -14,9 +14,7 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
@@ -26,10 +24,10 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tower::{Service, ServiceExt};
 
+use crate::stall_io::StallTimeoutIo;
 use crate::state::Limits;
 use crate::util::LogThrottle;
 
@@ -96,6 +94,7 @@ pub async fn serve(
             TokioIo::new(StallTimeoutIo::new(
                 stream,
                 limits.client_write_stall_timeout,
+                "client write stalled",
             )),
             TowerToHyperService::new(svc),
         );
@@ -122,91 +121,4 @@ pub async fn serve(
     }
     drop(abort_tx);
     Ok(())
-}
-
-/// A TcpStream wrapper that fails a write, flush, or shutdown with
-/// `TimedOut` once it has been pending for `stall`. Reads pass through
-/// untouched.
-struct StallTimeoutIo {
-    inner: TcpStream,
-    stall: Duration,
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-
-impl StallTimeoutIo {
-    fn new(inner: TcpStream, stall: Duration) -> Self {
-        StallTimeoutIo {
-            inner,
-            stall,
-            sleep: None,
-        }
-    }
-
-    /// Run one write-side operation; any Ready disarms the stall timer, a
-    /// Pending arms it, and the timer firing reports TimedOut.
-    fn poll_write_op<T>(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        op: impl FnOnce(&mut TcpStream, &mut Context<'_>) -> Poll<io::Result<T>>,
-    ) -> Poll<io::Result<T>> {
-        let this = self.get_mut();
-        match op(&mut this.inner, cx) {
-            Poll::Ready(r) => {
-                this.sleep = None;
-                Poll::Ready(r)
-            }
-            Poll::Pending => {
-                if this.sleep.is_none() {
-                    this.sleep = Some(Box::pin(tokio::time::sleep(this.stall)));
-                }
-                match this.sleep.as_mut().unwrap().as_mut().poll(cx) {
-                    Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "client write stalled",
-                    ))),
-                    Poll::Pending => Poll::Pending,
-                }
-            }
-        }
-    }
-}
-
-impl AsyncRead for StallTimeoutIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for StallTimeoutIo {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.poll_write_op(cx, |s, cx| Pin::new(s).poll_write(cx, buf))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_write_op(cx, |s, cx| Pin::new(s).poll_flush(cx))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_write_op(cx, |s, cx| Pin::new(s).poll_shutdown(cx))
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.poll_write_op(cx, |s, cx| Pin::new(s).poll_write_vectored(cx, bufs))
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
 }

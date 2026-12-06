@@ -154,8 +154,8 @@ pub fn load(path: &Path) -> Result<Settings, String> {
         }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    // The pass-phrase hash files have fixed names beside this file, so a
-    // world-readable config advertises exactly where the credentials live.
+    // The credential files have fixed names beside this file, so a
+    // world-readable config advertises exactly where they live.
     users::warn_if_files_exposed(&[path.to_path_buf()]);
     let raw: RawSettings = toml::from_str(&text)
         .map_err(|e| format!("invalid config file {}: {e}", path.display()))?;
@@ -249,9 +249,14 @@ pub fn write_default(path: &Path) -> Result<(), String> {
         }
         _ => format!("cannot create {}: {e}", path.display()),
     })?;
-    file.write_all(DEFAULT_CONFIG.as_bytes())
+    if let Err(e) = file
+        .write_all(DEFAULT_CONFIG.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    {
+        // Do not leave a half-written file we just created.
+        let _ = std::fs::remove_file(path);
+        return Err(format!("cannot write {}: {e}", path.display()));
+    }
     drop(file);
     // create_new is atomic against other writers, but the directory entry
     // itself needs a sync to survive a crash.
@@ -477,6 +482,29 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(s.upstream, "http://127.0.0.1:3000/".parse().unwrap());
+    }
+
+    #[test]
+    fn upstream_rejects_bad_authorities() {
+        for line in [
+            "upstream = \"http://:3000\"",
+            "upstream = \"http://127.0.0.1:abc\"",
+            "upstream = \"http://127.0.0.1:99999\"",
+            "upstream = \"http://127.0.0.1:\"",
+            "upstream = \"http://127.0.0.1:0\"",
+            "upstream = \"http://[]\"",
+            "upstream = \"http://[example.com]\"",
+            "upstream = \"http://user@host\"",
+        ] {
+            let err = load_str(&replace("upstream", line)).unwrap_err();
+            assert!(err.contains("upstream"), "{line}: {err}");
+        }
+        for line in [
+            "upstream = \"http://example.com\"",
+            "upstream = \"http://[::1]:80\"",
+        ] {
+            assert!(load_str(&replace("upstream", line)).is_ok(), "{line}");
+        }
     }
 
     #[test]

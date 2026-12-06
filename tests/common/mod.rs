@@ -203,6 +203,7 @@ pub(crate) async fn spawn_proxy_on_db(
         limits,
         db,
         None,
+        false,
         Arc::new(tokio::sync::Mutex::new(())),
         std::future::pending(),
         None,
@@ -219,7 +220,8 @@ pub(crate) async fn spawn_proxy_serve(
     queue_len: usize,
     limits: Limits,
     db: &std::path::Path,
-    edge_phrase: Option<&str>,
+    edge_secret: Option<&str>,
+    cookie_secure: bool,
     hash_slot: Arc<tokio::sync::Mutex<()>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     keep: Option<TempDir>,
@@ -237,7 +239,7 @@ pub(crate) async fn spawn_proxy_serve(
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join(edge_auth::EDGE_SECRET_FILE);
-    if let Some(phrase) = edge_phrase {
+    if let Some(phrase) = edge_secret {
         edge_auth::write_secret_file(&edge_path, phrase).unwrap();
     }
     let config = Config {
@@ -245,10 +247,10 @@ pub(crate) async fn spawn_proxy_serve(
         upstream: upstream.parse().unwrap(),
         front_page_message: "Site Description Here".into(),
         session_ttl: Duration::from_secs(600),
-        cookie_secure: false,
+        cookie_secure,
         fail_delay: Duration::ZERO,
         limits,
-        edge_auth: EdgeAuth::new(edge_path),
+        edge_auth: EdgeAuth::load(&edge_path).unwrap(),
         hash_slot,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -294,6 +296,7 @@ async fn spawn_proxy_on_db_keep(
         limits,
         db,
         None,
+        false,
         Arc::new(tokio::sync::Mutex::new(())),
         std::future::pending(),
         Some(keep),
@@ -510,7 +513,7 @@ pub(crate) fn run_add_user(dir: &std::path::Path, input: &str) -> std::process::
 pub(crate) const MONITOR_PHRASE: &str = "monitor test phrase 99! 012345678901";
 /// The phrase used for edge authentication in CLI tests (32+ characters,
 /// with ASCII digits and punctuation).
-pub(crate) const EDGE_PHRASE: &str = "edge-test-secret-000000000000000000001!";
+pub(crate) const EDGE_SECRET: &str = "edge-test-secret-000000000000000000001!";
 
 pub(crate) fn run_set_monitor_passphrase(
     dir: &std::path::Path,
@@ -655,15 +658,20 @@ pub(crate) fn spawn_serve_bound(dir: &std::path::Path) -> (std::process::Child, 
     }
 }
 
-/// A fake upstream: reads the request, sends headers plus one body byte,
-/// then holds the connection without sending more.
-pub(crate) fn spawn_stalled_upstream() -> tokio::task::JoinHandle<String> {
+/// Stalled upstream: sends one body byte then holds the connection open
+/// forever. Returns the address plus a counter that ticks each time a
+/// request's headers were fully read — the moment the stalled response
+/// starts, so callers can wait for it without guessing.
+pub(crate) fn spawn_stalled_upstream() -> tokio::task::JoinHandle<(String, Arc<AtomicUsize>)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
     tokio::spawn(async move {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
+                let requests = requests.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let mut got = Vec::new();
@@ -677,12 +685,13 @@ pub(crate) fn spawn_stalled_upstream() -> tokio::task::JoinHandle<String> {
                     let _ = s
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nx")
                         .await;
+                    requests.fetch_add(1, Ordering::SeqCst);
                     // Hold the connection open without sending more.
                     std::future::pending::<()>().await;
                 });
             }
         });
-        addr
+        (addr, counter)
     })
 }
 
@@ -741,7 +750,7 @@ pub(crate) async fn read_head(s: &mut tokio::net::TcpStream) -> String {
 }
 
 // ---------------------------------------------------------------------
-// Item 3/5: raw upstream + raw client probes
+// Raw upstream + raw client probes
 // ---------------------------------------------------------------------
 #[derive(Clone, Copy)]
 pub(crate) enum ProbeUp {
@@ -757,6 +766,9 @@ pub(crate) enum ProbeUp {
     DripChunks,
     /// Chunked 200 carrying a Set-Cookie trailer for wsb_session.
     Trailers,
+    /// Read the request headers, then stop draining: a request with a
+    /// body is held unanswered, a GET gets a plain 200.
+    Hold,
 }
 
 /// Raw-TCP keep-alive upstream for the item-3/5 tests; logs every body
@@ -864,6 +876,21 @@ pub(crate) async fn spawn_probe_upstream(
                                 }
                             }
                             return;
+                        }
+                        ProbeUp::Hold => {
+                            if cl > 0 {
+                                // A body it never drains and never
+                                // answers: the gate's upstream
+                                // write-stall timeout must end this.
+                                std::future::pending::<()>().await;
+                            }
+                            if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue 'conn;
                         }
                         ProbeUp::Trailers => {
                             if s.write_all(

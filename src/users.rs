@@ -38,6 +38,12 @@ CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_name)";
 /// live data in users.db-wal/-shm as well — required for Litestream backups.
 /// `open` has already set the busy timeout, so this pragma also waits.
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
+    // A database already in WAL is left untouched; the unconditional
+    // update would still rewrite the header on every open.
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
     let mode: String =
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
@@ -51,11 +57,11 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Foreign keys, every table the file should have, and the schema-version
-/// stamp. The busy timeout is already set per connection by `open`.
+/// Every table the file should have, and the schema-version stamp. The
+/// busy timeout is already set per connection by `open`.
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
-        "PRAGMA foreign_keys = ON;\n{SCHEMA};\nPRAGMA user_version = {SCHEMA_VERSION}"
+        "{SCHEMA};\nPRAGMA user_version = {SCHEMA_VERSION}"
     ))
 }
 
@@ -186,6 +192,11 @@ pub(crate) fn checked_phc(phc: &str) -> Result<PasswordHash, password_hash::Erro
     let parsed = PasswordHash::new(phc)?;
     if parsed.algorithm.as_str() != "argon2id" {
         return Err(password_hash::Error::Algorithm);
+    }
+    // Only Argon2 v=19 (0x13) hashes are accepted; any other version —
+    // or none — is rejected rather than passed to the verifier.
+    if parsed.version != Some(Version::V0x13 as u32) {
+        return Err(password_hash::Error::ParamsInvalid);
     }
     // A credential must carry both a salt and a hash output; the PHC
     // format itself makes both optional.
@@ -449,7 +460,7 @@ pub(crate) fn warn_if_files_exposed(paths: &[PathBuf]) {
         .iter()
         .map(|(p, _)| p.display().to_string())
         .collect();
-    crate::util::log_err(&format!(
+    crate::util::log_warn(&format!(
         "web-safe-block: warning: {} accessible to other users; run: chmod 600 {}",
         files.join(", "),
         paths.join(" ")
@@ -519,18 +530,16 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
     };
     let users_info = table_info(&conn, "users").map_err(cannot_open)?;
     let sessions_info = table_info(&conn, "sessions").map_err(cannot_open)?;
-    if !users_info.is_empty() {
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(cannot_open)?;
-        if version != SCHEMA_VERSION {
-            return Err(format!(
-                "{} has schema version {version}, expected {SCHEMA_VERSION}; stop serve, move users.db together with \
-                 users.db-wal and users.db-shm aside, and re-add users with: \
-                 web-safe-block add-user < users.txt",
-                path.display()
-            ));
-        }
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(cannot_open)?;
+    if !users_info.is_empty() && version != SCHEMA_VERSION {
+        return Err(format!(
+            "{} has schema version {version}, expected {SCHEMA_VERSION}; stop serve, move users.db together with \
+             users.db-wal and users.db-shm aside, and re-add users with: \
+             web-safe-block add-user < users.txt",
+            path.display()
+        ));
     }
     if let Some(what) = schema_problem(&conn, &users_info, &sessions_info).map_err(cannot_open)? {
         return Err(format!(
@@ -550,7 +559,15 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
         return Ok(conn);
     }
     configure(&conn).map_err(cannot_open)?;
-    init(&conn).map_err(cannot_open)?;
+    // Foreign-key enforcement is per connection, so it is switched on for
+    // every read-write open — including the ones that skip `init` below.
+    conn.execute_batch("PRAGMA foreign_keys = ON")
+        .map_err(cannot_open)?;
+    // Schema creation and the version stamp only when actually needed: a
+    // database already at SCHEMA_VERSION with both tables is untouched.
+    if version != SCHEMA_VERSION || users_info.is_empty() || sessions_info.is_empty() {
+        init(&conn).map_err(cannot_open)?;
+    }
     Ok(conn)
 }
 
@@ -741,6 +758,10 @@ fn add_users_inner(
             Some(format!(
                 "user name '{name}' must be 1-64 printable ASCII characters"
             ))
+        } else if name.starts_with('-') {
+            // A leading dash would collide with command-line flags in
+            // operator tooling.
+            Some(format!("user name '{name}' must not start with '-'"))
         } else if phrase.is_empty() {
             Some(format!("user '{name}' has no pass phrase"))
         } else if let Some(p) = phrase_problem(&phrase) {
@@ -858,6 +879,10 @@ pub struct UserStore {
 impl UserStore {
     /// Open an existing database; errors if it is missing or has no users.
     pub fn open(path: &Path) -> Result<Self, String> {
+        // Warm the dummy PHC here, off the request path: the first
+        // unknown-user login then costs one Argon2 hash, not two
+        // back-to-back through the serialized hash slot.
+        std::sync::LazyLock::force(&DUMMY_PHC);
         open(path, OpenKind::Serve).map(|conn| UserStore {
             conn: Mutex::new(conn),
         })
@@ -1035,6 +1060,24 @@ mod tests {
     }
 
     #[test]
+    fn checked_phc_requires_argon2id_v19() {
+        let good = hash_phrase("abc").unwrap();
+        assert!(checked_phc(&good).is_ok(), "{good}");
+        // Any version other than v=19 (0x13) — or none — is rejected.
+        assert!(checked_phc(&good.replace("v=19", "v=99")).is_err());
+        assert!(checked_phc(&good.replacen("$v=19", "", 1)).is_err());
+        assert!(checked_phc(&good.replace("v=19", "v=16")).is_err());
+        // Salt or hash output below the PHC minimums fail at parse.
+        for bad in [
+            "$argon2id$v=19$m=12288,t=3,p=1$AA$AA",
+            "$argon2id$v=19$m=12288,t=3,p=1$AAAA$AAAA",
+            "$argon2id$v=19$m=12288,t=3,p=1",
+        ] {
+            assert!(checked_phc(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn phrase_problem_cases() {
         // Exactly 20 non-whitespace chars with digit and punctuation is fine.
         assert_eq!(phrase_problem("abcd efgh ijkl mnop qr1!"), None);
@@ -1112,13 +1155,36 @@ mod tests {
             "{long} Correct Horse Battery Staple 42!\n\
              bad\x07name Correct Horse Battery Staple 42!\n\
              naïf Correct Horse Battery Staple 42!\n\
+             -flaggy Correct Horse Battery Staple 42!\n\
              good-name Correct Horse Battery Staple 42!\n"
         );
         let mut err = Vec::new();
         let (added, skipped) = add_users(&conn, input.as_bytes(), &mut err).unwrap();
         let err = String::from_utf8(err).unwrap();
-        assert_eq!((added, skipped), (1, 3), "{err}");
+        assert_eq!((added, skipped), (1, 4), "{err}");
         assert!(err.contains("1-64 printable ASCII"), "{err}");
+        assert!(err.contains("must not start with '-'"), "{err}");
+    }
+
+    /// Foreign keys must be enforced on a reopened database too, where
+    /// `init` (and its schema creation) is skipped.
+    #[test]
+    fn reopened_db_enforces_foreign_keys() {
+        let dir = TempDir::new("fk-reopen");
+        let path = dir.join("users.db");
+        drop(open_for_add(&path).unwrap());
+        // The second open finds the schema current and skips `init`.
+        let conn = open_for_add(&path).unwrap();
+        let on: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(on, 1);
+        let orphan = conn.execute(
+            "INSERT INTO sessions (cookie_string, user_name, timestamp, created) \
+             VALUES ('c', 'nobody', 0, 0)",
+            [],
+        );
+        assert!(orphan.is_err(), "orphan session row was accepted");
     }
 
     #[test]
@@ -1482,7 +1548,7 @@ mod tests {
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
         drop(conn);
-        // A version-1 db opens read-only and read-write.
+        // A db at the current schema version opens read-only and read-write.
         let conn = open_read_only(&path).unwrap();
         assert_eq!(list_users(&conn).unwrap().len(), 1);
         drop(conn);

@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 
-// With no edge pass phrase file (as in most of these tests), the loopback
+// With no edge secret file (as in most of these tests), the loopback
 // peer is trusted and CF-Connecting-IP keys the rate limit — that is the
 // no-file contract; edge_secret_gates_and_trusts_cf_ip covers the
 // shared-secret mode.
@@ -73,6 +73,7 @@ async fn edge_secret_gates_and_trusts_cf_ip() {
         Limits::default(),
         &db,
         Some(secret),
+        false,
         Arc::new(tokio::sync::Mutex::new(())),
         std::future::pending(),
         None,
@@ -556,6 +557,7 @@ async fn login_waiters_saturated_is_busy() {
         limits,
         &db,
         None,
+        false,
         hash_slot.clone(),
         std::future::pending(),
         None,
@@ -615,4 +617,82 @@ async fn login_waiters_saturated_is_busy() {
     for p in parked {
         let _ = p.await;
     }
+}
+
+/// `cookie_secure = true` end to end: the session cookie is
+/// `__Host-wsb_session` with Secure, an http Origin is cross-site, the
+/// upstream sees `X-Forwarded-Proto: https`, and a plain `wsb_session`
+/// cookie is not a credential.
+#[tokio::test]
+async fn cookie_secure_cookie_and_headers() {
+    let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
+    let (_dir, db) = user_db();
+    let (proxy, _monitor_addr, _serve) = spawn_proxy_serve(
+        &upstream,
+        100,
+        Limits::default(),
+        &db,
+        None,
+        true,
+        Arc::new(tokio::sync::Mutex::new(())),
+        std::future::pending(),
+        None,
+    )
+    .await;
+    let base = format!("http://{proxy}");
+    let client = client();
+
+    // Under cookie_secure the gate speaks https upstream-side: an http
+    // Origin is cross-site.
+    let resp = client
+        .post(format!("{base}/__wsb/login"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ORIGIN, format!("http://{proxy}"))
+        .body("user=alice&phrase=Correct-Horse-Battery-42&next=%2F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    let resp = client
+        .post(format!("{base}/__wsb/login"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", "same-origin")
+        .body("user=alice&phrase=Correct-Horse-Battery-42&next=%2F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 303);
+    let cookies = set_cookie_values(&resp);
+    let cookie = cookies
+        .iter()
+        .find(|c| c.starts_with("__Host-wsb_session="))
+        .unwrap_or_else(|| panic!("no __Host- cookie in {cookies:?}"));
+    assert!(cookie.contains("Secure"), "{cookie}");
+    let token = cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("__Host-wsb_session=")
+        .unwrap();
+
+    // The plain name is not a credential under cookie_secure.
+    let resp = client
+        .get(format!("{base}/dump"))
+        .header(header::COOKIE, format!("wsb_session={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+
+    // The __Host- cookie is, and the upstream sees https.
+    let resp = client
+        .get(format!("{base}/dump"))
+        .header(header::COOKIE, format!("__Host-wsb_session={token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("x-forwarded-proto: https"), "{body}");
 }

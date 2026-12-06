@@ -43,14 +43,17 @@ impl Drop for UnixMonitorGuard {
 pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener, MonitorGuard)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
-    let parent = path.parent().unwrap_or(Path::new("/"));
+    let parent = crate::passphrase_file::parent_dir(path);
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
             ErrorKind::InvalidInput,
             format!("monitor socket path {} has no file name", path.display()),
         )
     })?;
-    let lockdir = parent.join(format!(".{}", name.to_string_lossy()));
+    // Built as an OsString: the socket file name need not be UTF-8.
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(name);
+    let lockdir = parent.join(lock_name);
     // The socket is first bound at lockdir/s — three bytes longer than
     // the configured path — and must fit sockaddr_un.sun_path with room
     // for its NUL terminator.
@@ -131,6 +134,10 @@ pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener,
         let listener = UnixListener::bind(&sock)
             .map_err(|e| io::Error::new(e.kind(), format!("binding {}: {e}", sock.display())))?;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+        // The socket's identity, taken before publishing: on a post-link
+        // error the published file is removed only if it is still this
+        // same socket, not a replacement somebody else dropped there.
+        let sock_md = std::fs::symlink_metadata(&sock)?;
         // Publish no-clobber: a path that appears between the check above
         // and now is left alone and reported instead of being replaced.
         if let Err(e) = std::fs::hard_link(&sock, path) {
@@ -142,9 +149,18 @@ pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener,
                 _ => e,
             });
         }
-        std::fs::remove_file(&sock)?;
-        let md = std::fs::symlink_metadata(path)?;
-        Ok((listener, md.dev(), md.ino()))
+        let result = (|| {
+            std::fs::remove_file(&sock)?;
+            let md = std::fs::symlink_metadata(path)?;
+            Ok((listener, md.dev(), md.ino()))
+        })();
+        if result.is_err()
+            && let Ok(md) = std::fs::symlink_metadata(path)
+            && (md.dev(), md.ino()) == (sock_md.dev(), sock_md.ino())
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        result
     })();
     match result {
         Ok((listener, dev, ino)) => {
@@ -199,30 +215,46 @@ enum LockRace {
 /// NotFound seen afterwards means a racing teardown unlinked `lockdir`
 /// and is retryable.
 fn lock_attempt(path: &Path, lockdir: &Path) -> Result<std::fs::File, LockRace> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    // O_NOFOLLOW | O_DIRECTORY so a planted regular file or a symlink to
+    // a foreign directory fails the open instead of being locked.
+    let open_lockdir = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(lockdir)
+    };
+    // Classify an open_lockdir failure. ELOOP is a planted symlink and
+    // ENOTDIR a planted regular file: both mean "exists and is not a
+    // directory". NotFound is a racing teardown and is retryable.
+    let open_race = |e: io::Error| {
+        if e.raw_os_error() == Some(libc::ELOOP) || e.raw_os_error() == Some(libc::ENOTDIR) {
+            LockRace::Fatal(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("{} exists and is not a directory", lockdir.display()),
+            ))
+        } else if e.kind() == ErrorKind::NotFound {
+            LockRace::Gone(e)
+        } else {
+            LockRace::Fatal(e)
+        }
+    };
 
     match std::fs::DirBuilder::new().mode(0o700).create(lockdir) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            // Crash litter is fine only if it is a real directory.
-            match std::fs::symlink_metadata(lockdir) {
-                Ok(md) if md.is_dir() => {}
-                Ok(_) => {
-                    return Err(LockRace::Fatal(io::Error::new(
-                        ErrorKind::AlreadyExists,
-                        format!("{} exists and is not a directory", lockdir.display()),
-                    )));
-                }
-                Err(e) if e.kind() == ErrorKind::NotFound => return Err(LockRace::Gone(e)),
-                Err(e) => return Err(LockRace::Fatal(e)),
+            // Crash litter is fine only if it is a real directory; the
+            // flag-guarded open is the check.
+            if let Err(e) = open_lockdir() {
+                return Err(open_race(e));
             }
         }
         Err(e) => return Err(LockRace::Fatal(e)),
     }
-    let f = match std::fs::File::open(lockdir) {
+    let f = match open_lockdir() {
         Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Err(LockRace::Gone(e)),
-        Err(e) => return Err(LockRace::Fatal(e)),
+        Err(e) => return Err(open_race(e)),
     };
     match f.try_lock() {
         Ok(()) => {
@@ -305,7 +337,7 @@ fn probe_with(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod unix_tests {
     use super::*;
     use crate::monitor::{

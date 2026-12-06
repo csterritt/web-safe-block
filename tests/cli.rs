@@ -66,15 +66,6 @@ fn cli_requires_config() {
     assert!(stderr.contains("upstream"), "{stderr}");
 }
 
-/// Independent SHA-256 hex oracle for the digest assertions.
-fn sha256_hex(token: &str) -> String {
-    use sha2::Digest;
-    sha2::Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 /// `generate-edge-secret` prints a random secret once, writes only a 0600
 /// sha256 digest file named `edge_secret`, and resolves that file next to
 /// `-c` config.
@@ -429,8 +420,203 @@ fn cli_config_file_permissions() {
     assert!(stderr.contains("accessible to other users"), "{stderr}");
     assert!(stderr.contains("mode 0644"), "{stderr}");
     assert!(stderr.contains("config.toml"), "{stderr}");
+    // CLI warnings are untimestamped — no RFC 3339 log prefix.
+    assert!(
+        stderr.lines().all(|l| l.starts_with("web-safe-block:")),
+        "{stderr}"
+    );
     assert_eq!(
         config.metadata().unwrap().permissions().mode() & 0o777,
         0o644
+    );
+}
+
+/// An edge_secret file that is malformed, a dangling symlink, or
+/// unreadable fails serve at startup — never silently ignored.
+#[test]
+fn cli_bad_edge_secret_refuses_serve() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = config_dir();
+    assert!(
+        run_add_user(&dir, "alice Correct-Horse-Battery-42\n")
+            .status
+            .success()
+    );
+    let path = dir.join("edge_secret");
+    let serve_fails = |needle: &str| {
+        let out = bin().arg("serve").current_dir(&dir).output().unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("edge secret"), "stderr: {stderr}");
+        assert!(stderr.contains(needle), "stderr: {stderr}");
+    };
+
+    std::fs::write(&path, "not-a-hash\n").unwrap();
+    serve_fails("invalid");
+
+    // A dangling symlink is a startup error, not a missing file.
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(dir.join("no-such-target"), &path).unwrap();
+    serve_fails("dangling symlink");
+
+    // An unreadable file is a startup error — but root reads anything.
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, format!("sha256:{}\n", "a".repeat(64))).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        serve_fails("cannot read");
+    }
+}
+
+/// The default `unix:monitor.sock` resolves next to the config file; for
+/// a config in the cwd that is the bare name `monitor.sock`, whose parent
+/// is `.` — and a world-writable `.` must still warn.
+#[test]
+fn cli_unix_monitor_warns_on_writable_dir() {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = config_dir();
+    assert!(
+        run_add_user(&dir, "alice Correct-Horse-Battery-42\n")
+            .status
+            .success()
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let mut child = bin()
+        .arg("serve")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The warning fires during startup; wait for the listening line.
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    for _ in 0..10 {
+        line.clear();
+        if out.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if line.contains("listening on") {
+            break;
+        }
+    }
+    assert!(line.contains("listening on"), "{line}");
+    // Stop the process cleanly and collect its stderr.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("writable by other users"), "{stderr}");
+}
+
+/// `web-safe-block monitor` over a TCP monitor_addr: the pass phrase is
+/// read from stdin, a second client gets the busy refusal, and a clean
+/// server close exits the connected client 0. (The auth throttle would
+/// need many failures and a wait, so it stays untested here.)
+#[test]
+fn cli_monitor_tcp() {
+    use std::io::{BufRead, Write};
+    let dir = config_dir();
+    assert!(
+        run_add_user(&dir, "alice Correct-Horse-Battery-42\n")
+            .status
+            .success()
+    );
+    assert!(
+        run_set_monitor_passphrase(&dir, &format!("{MONITOR_PHRASE}\n"))
+            .status
+            .success()
+    );
+    let free_port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let port = free_port();
+    let listen = free_port();
+    edit_config(
+        &dir.join("config.toml"),
+        "monitor_addr",
+        &format!("monitor_addr = \"127.0.0.1:{port}\""),
+    );
+    // Other tests run serve in parallel; do not collide on the default
+    // listen port.
+    edit_config(
+        &dir.join("config.toml"),
+        "listen_addr",
+        &format!("listen_addr = \"127.0.0.1:{listen}\""),
+    );
+    let serve = bin()
+        .arg("serve")
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Wait until the monitor accepts.
+    let mut up = false;
+    for _ in 0..200 {
+        if let Ok(s) = std::net::TcpStream::connect(format!("127.0.0.1:{port}")) {
+            drop(s);
+            up = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(up, "monitor never listened");
+
+    // First client: stdin phrase, then the stream's first line.
+    let mut mon1 = bin()
+        .arg("monitor")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    mon1.stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{MONITOR_PHRASE}\n").as_bytes())
+        .unwrap();
+    let mut out1 = BufReader::new(mon1.stdout.take().unwrap());
+    let mut line = String::new();
+    out1.read_line(&mut line).unwrap();
+    assert!(line.contains("\"kind\""), "{line}");
+
+    // A second client authenticates, then is refused: the busy error
+    // lands on stderr with a nonzero exit.
+    let mut mon2 = bin()
+        .arg("monitor")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    mon2.stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{MONITOR_PHRASE}\n").as_bytes())
+        .unwrap();
+    let out2 = mon2.wait_with_output().unwrap();
+    assert_eq!(out2.status.code(), Some(1), "{out2:?}");
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("another monitor is already connected"),
+        "{stderr2}"
+    );
+
+    // A clean server close ends the connected client with exit 0.
+    unsafe { libc::kill(serve.id() as i32, libc::SIGTERM) };
+    serve.wait_with_output().unwrap();
+    let out1 = mon1.wait_with_output().unwrap();
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
     );
 }
