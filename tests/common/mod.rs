@@ -511,9 +511,6 @@ pub(crate) fn run_add_user(dir: &std::path::Path, input: &str) -> std::process::
 
 /// The phrase used for the monitor in CLI tests (meets the strength rules).
 pub(crate) const MONITOR_PHRASE: &str = "monitor test phrase 99! 012345678901";
-/// The phrase used for edge authentication in CLI tests (32+ characters,
-/// with ASCII digits and punctuation).
-pub(crate) const EDGE_SECRET: &str = "edge-test-secret-000000000000000000001!";
 
 pub(crate) fn run_set_monitor_passphrase(
     dir: &std::path::Path,
@@ -771,8 +768,8 @@ pub(crate) enum ProbeUp {
     Hold,
 }
 
-/// Raw-TCP keep-alive upstream for the item-3/5 tests; logs every body
-/// read, EOF and error into `log` ("conn N: ..." lines).
+/// Raw-TCP keep-alive upstream for the proxy timeout/cancellation tests;
+/// logs every body read, EOF and error into `log` ("conn N: ..." lines).
 pub(crate) async fn spawn_probe_upstream(
     behavior: ProbeUp,
 ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {

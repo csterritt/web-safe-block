@@ -26,8 +26,8 @@ use crate::rate_limit::RATE_LIMIT_WINDOW;
 use crate::sessions::reload_sessions;
 use crate::state::{AppState, Config};
 use crate::util::{
-    LOGIN_PATH, LOGOUT_PATH, LockExt, LogThrottle, client_key, is_reserved_path, plain_response,
-    valid_host,
+    LOGIN_PATH, LOGOUT_PATH, LockExt, LogThrottle, client_key, cross_site, is_reserved_path,
+    plain_response, valid_host,
 };
 
 /// Login form size cap; enforced by `login_body_deadline` while it
@@ -48,12 +48,27 @@ pub fn build_router(config: Config, events: Arc<EventQueue>) -> Result<Router, S
     Ok(Router::new()
         .route(
             LOGIN_PATH,
-            get(login_redirect).post(login.layer(middleware::from_fn_with_state(
-                state.config.limits.request_body_timeout,
-                login_body_deadline,
+            get(login_redirect).post(
+                login
+                    .layer(middleware::from_fn_with_state(
+                        state.config.limits.request_body_timeout,
+                        login_body_deadline,
+                    ))
+                    // The last layer is outermost: cross-site rejection
+                    // runs before the body is buffered.
+                    .layer(middleware::from_fn_with_state(
+                        state.clone(),
+                        reject_cross_site,
+                    )),
+            ),
+        )
+        .route(
+            LOGOUT_PATH,
+            get(logout_page).post(logout.layer(middleware::from_fn_with_state(
+                state.clone(),
+                reject_cross_site,
             ))),
         )
-        .route(LOGOUT_PATH, get(logout_page).post(logout))
         // Answered by the gate for everyone; never forwarded upstream.
         .route(
             "/robots.txt",
@@ -134,6 +149,16 @@ fn edge_trust(state: &AppState, req: &mut Request) -> EdgeTrust {
     edge
 }
 
+/// Reject a cross-site login/logout POST on its headers alone — before
+/// `login_body_deadline` buffers anything, so a cross-site POST cannot
+/// stall a connection slot or misclassify as a body error.
+async fn reject_cross_site(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if cross_site(req.headers(), state.config.cookie_secure) {
+        return crate::auth::forbidden();
+    }
+    next.run(req).await
+}
+
 /// Buffer the login form within `request_body_timeout`, so a client that
 /// sends headers then stalls can't hold the connection.
 async fn login_body_deadline(State(limit): State<Duration>, req: Request, next: Next) -> Response {
@@ -171,24 +196,27 @@ async fn login_body_deadline(State(limit): State<Duration>, req: Request, next: 
 /// outcome was recorded (defaults: kind `other`, status 499).
 pub(crate) struct PendingEvent {
     pub(crate) events: Arc<EventQueue>,
-    pub(crate) ev: Mutex<Event>,
+    pub(crate) ev: Mutex<Option<Event>>,
 }
 
 impl PendingEvent {
     /// Set the outcome recorded when the event is pushed.
     pub(crate) fn set(&self, kind: EventKind, status: u16, user: Option<String>) {
         let mut ev = self.ev.lock_or_recover();
-        ev.kind = kind;
-        ev.status = status;
-        ev.user = user;
+        if let Some(ev) = ev.as_mut() {
+            ev.kind = kind;
+            ev.status = status;
+            ev.user = user;
+        }
     }
 }
 
 impl Drop for PendingEvent {
     fn drop(&mut self) {
         // A poisoned mutex during unwinding must not abort the process.
-        self.events
-            .push(self.ev.get_mut().unwrap_or_else(|e| e.into_inner()).clone());
+        if let Some(ev) = self.ev.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            self.events.push(ev);
+        }
     }
 }
 
@@ -263,7 +291,7 @@ async fn record_event(State(state): State<AppState>, mut req: Request, next: Nex
     // as a client-closed request when the Arc below drops on cancellation.
     let pending = Arc::new(PendingEvent {
         events: state.events.clone(),
-        ev: Mutex::new(Event {
+        ev: Mutex::new(Some(Event {
             seq: 0,
             time: String::new(),
             kind: EventKind::Other,
@@ -274,7 +302,7 @@ async fn record_event(State(state): State<AppState>, mut req: Request, next: Nex
             user: None,
             user_agent,
             truncated,
-        }),
+        })),
     });
     req.extensions_mut()
         .insert(EventSlot(Arc::downgrade(&pending)));

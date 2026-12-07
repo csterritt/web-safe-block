@@ -58,16 +58,41 @@ struct Shared {
     fatal: Mutex<Option<String>>,
     /// Live client threads; finished ones are reaped by the accept loop.
     clients: Mutex<Vec<ClientEntry>>,
+    /// The event queue clients wait on; `signal` wakes their `pending`
+    /// wait so an idle monitor does not lag a shutdown by IDLE_CHECK.
+    events: Arc<EventQueue>,
     /// Write end of the accept loop's wake pipe: one byte wakes the
     /// blocking poll so shutdown is immediate, not after a sleep.
     wake: Mutex<std::os::unix::net::UnixStream>,
 }
 
-/// A live client thread plus a second handle on its stream, so shutdown
-/// can cut a blocked read or write short instead of waiting it out.
+/// A live client thread, a second handle on its stream (so shutdown can
+/// cut a blocked read or write short instead of waiting it out), and a
+/// flag its exit guard sets on any exit, panic included. Lock order is
+/// clients → stream slot; a client thread only ever locks its own slot.
 struct ClientEntry {
     handle: thread::JoinHandle<()>,
-    stream: Option<Box<dyn MonitorStream>>,
+    stream: Arc<Mutex<Option<Box<dyn MonitorStream>>>>,
+    done: Arc<AtomicBool>,
+}
+
+/// Declared first in a client thread so it drops last — after the
+/// thread's own stream and the disconnect/pending guards, on panic too:
+/// clearing the shared stream clone sends the peer EOF without waiting
+/// on the reaper, `done` marks the entry reaped-or-not-yet-joined, and
+/// the wake makes the accept loop collect it.
+struct ClientExit<'a> {
+    slot: &'a Mutex<Option<Box<dyn MonitorStream>>>,
+    done: &'a AtomicBool,
+    shared: &'a Shared,
+}
+
+impl Drop for ClientExit<'_> {
+    fn drop(&mut self) {
+        drop(self.slot.lock_or_recover().take());
+        self.done.store(true, Ordering::Release);
+        wake_reaper(self.shared);
+    }
 }
 
 /// `shutdown(Shutdown::Both)` on every registered client stream: blocked
@@ -75,7 +100,7 @@ struct ClientEntry {
 /// so joining the client threads never waits out WRITE_TIMEOUT.
 fn close_client_streams(shared: &Shared) {
     for e in shared.clients.lock_or_recover().iter() {
-        if let Some(s) = &e.stream {
+        if let Some(s) = &*e.stream.lock_or_recover() {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -122,8 +147,10 @@ impl Monitor {
 
     fn signal(&self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
-        // Wake the blocking poll: one byte on the pipe. Nonblocking, so a
-        // full pipe (a byte already pending) cannot stall a signal.
+        // Wake a client waiting in pending_or_stop and the accept loop's
+        // blocking poll: the pipe byte is nonblocking, so a full pipe (a
+        // byte already pending) cannot stall a signal.
+        self.shared.events.wake();
         wake_reaper(&self.shared);
     }
 
@@ -186,6 +213,7 @@ pub fn spawn_monitor(
         accept_done: AtomicBool::new(false),
         fatal: Mutex::new(None),
         clients: Mutex::new(Vec::new()),
+        events: events.clone(),
         wake: Mutex::new(wake_write),
     });
     let thread_shared = shared.clone();
@@ -207,18 +235,25 @@ fn is_fatal_accept_error(e: &io::Error) -> bool {
     )
 }
 
-/// Join finished client threads, logging panics, and drop their handles.
+/// Collect finished client threads under the lock, then join them after
+/// it is released — joining waits on the thread's exit guard, which
+/// takes the slot lock a `close_client_streams` walk may be holding.
 fn reap_clients(shared: &Shared) {
-    let mut clients = shared.clients.lock_or_recover();
-    let mut i = 0;
-    while i < clients.len() {
-        if clients[i].handle.is_finished() {
-            let h = clients.swap_remove(i);
-            if h.handle.join().is_err() {
-                CLIENT_PANICKED.log("web-safe-block: monitor connection thread panicked");
+    let mut finished = Vec::new();
+    {
+        let mut clients = shared.clients.lock_or_recover();
+        let mut i = 0;
+        while i < clients.len() {
+            if clients[i].done.load(Ordering::Acquire) || clients[i].handle.is_finished() {
+                finished.push(clients.swap_remove(i));
+            } else {
+                i += 1;
             }
-        } else {
-            i += 1;
+        }
+    }
+    for h in finished {
+        if h.handle.join().is_err() {
+            CLIENT_PANICKED.log("web-safe-block: monitor connection thread panicked");
         }
     }
 }
@@ -316,17 +351,24 @@ fn accept_loop(
             let conn_events = events.clone();
             let pending = pending_auth.clone();
             let conn_shared = shared.clone();
-            let registered = stream.try_clone().ok();
+            let registered = Arc::new(Mutex::new(stream.try_clone().ok()));
+            let done = Arc::new(AtomicBool::new(false));
+            let (slot, exit_done) = (registered.clone(), done.clone());
             let spawned = thread::Builder::new()
                 .name("wsb-monitor-conn".into())
                 .spawn(move || {
+                    let _exit = ClientExit {
+                        slot: &slot,
+                        done: &exit_done,
+                        shared: &conn_shared,
+                    };
                     serve_authenticated(stream, auth, &conn_events, &pending, &conn_shared);
-                    wake_reaper(&conn_shared);
                 });
             match spawned {
                 Ok(h) => shared.clients.lock_or_recover().push(ClientEntry {
                     handle: h,
                     stream: registered,
+                    done,
                 }),
                 Err(e) => {
                     SPAWN_FAILED.log(&format!(
@@ -346,10 +388,17 @@ fn accept_loop(
         }
         let conn_events = events.clone();
         let conn_shared = shared.clone();
-        let registered = stream.try_clone().ok();
+        let registered = Arc::new(Mutex::new(stream.try_clone().ok()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (slot, exit_done) = (registered.clone(), done.clone());
         let spawned = thread::Builder::new()
             .name("wsb-monitor-conn".into())
             .spawn(move || {
+                let _exit = ClientExit {
+                    slot: &slot,
+                    done: &exit_done,
+                    shared: &conn_shared,
+                };
                 // A panic must still free the monitor slot.
                 struct Guard<'a>(&'a EventQueue);
                 impl Drop for Guard<'_> {
@@ -359,12 +408,12 @@ fn accept_loop(
                 }
                 let _guard = Guard(&conn_events);
                 let _ = serve_monitor(stream, &conn_events, &conn_shared);
-                wake_reaper(&conn_shared);
             });
         match spawned {
             Ok(h) => shared.clients.lock_or_recover().push(ClientEntry {
                 handle: h,
                 stream: registered,
+                done,
             }),
             Err(e) => {
                 SPAWN_FAILED.log(&format!(
@@ -585,7 +634,11 @@ fn serve_monitor(
     // First probe happens at the first idle check after EOF is seen.
     let mut next_probe: Option<Instant> = None;
     while !shared.shutdown.load(Ordering::SeqCst) {
-        let (batch, dropped) = events.pending(IDLE_CHECK);
+        let (batch, dropped) = events.pending_or_stop(IDLE_CHECK, &shared.shutdown);
+        // Woken for shutdown: no read_eof/probe on a shut-down socket.
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
         let mut out = String::new();
         // UTC midnight passed: send each finished day's final counts.
         let today = events.utc_day();
@@ -889,6 +942,80 @@ mod tests {
         let v = next_line(&mut r2).unwrap();
         assert_eq!(v["kind"], "daily_counts");
         assert_eq!(v["counts"]["monitor_auth_failed"], 1);
+    }
+
+    /// Finding 1 regression: a refused client's socket must reach EOF
+    /// promptly without another client connecting to re-trigger the
+    /// reaper — before the exit guard, the registered stream clone could
+    /// outlive the refusal and hold the socket open until the next accept.
+    #[test]
+    fn rejected_client_gets_eof_without_next_client() {
+        let q = Arc::new(EventQueue::new(10));
+        let mut auth =
+            MonitorAuth::from_phrase(PHRASE, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
+        auth.timeout = Duration::from_secs(5);
+        auth.fail_delay = Duration::from_millis(1);
+        // Every wrong phrase spends a budget slot with no refunds.
+        auth.max_failures = 10_000;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _monitor = spawn_monitor(
+            MonitorListener::Tcp(listener),
+            q.clone(),
+            Some(Arc::new(auth)),
+        )
+        .unwrap();
+        for i in 0..20 {
+            let (s, mut r) = auth_client(addr, Some("not the phrase 123?"));
+            // A read timeout stands in for "hangs forever": EOF must come
+            // from the server close, not from a second client connecting.
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            assert!(line.contains("authentication failed"), "{line}");
+            line.clear();
+            assert_eq!(
+                r.read_line(&mut line).unwrap(),
+                0,
+                "iteration {i}: no EOF after the refusal"
+            );
+        }
+    }
+
+    /// Finding 9 regression: shutdown wakes an idle monitor's pending
+    /// wait instead of polling out the idle check, and never writes a
+    /// heartbeat to a socket that is already being closed.
+    #[test]
+    fn idle_monitor_shutdown_is_prompt() {
+        let q = Arc::new(EventQueue::new(10));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let monitor = spawn_monitor(MonitorListener::Tcp(listener), q.clone(), None).unwrap();
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut r = std::io::BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
+            "daily_counts"
+        );
+        let t = Instant::now();
+        monitor.shutdown();
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "shutdown took {:?} with an idle monitor attached",
+            t.elapsed()
+        );
+        // The client sees EOF and never a heartbeat written mid-shutdown.
+        loop {
+            line.clear();
+            let n = r.read_line(&mut line).unwrap();
+            assert!(!line.contains("heartbeat"), "{line}");
+            if n == 0 {
+                break;
+            }
+        }
     }
 
     #[test]

@@ -189,9 +189,8 @@ pub(crate) fn reload_sessions(state: &AppState) -> rusqlite::Result<i64> {
     for (k, s) in sessions.iter() {
         by_user.entry(s.user.as_str()).or_default().push(k);
     }
-    for keys in by_user.values() {
-        let mut keys = keys.clone();
-        keys.sort_by(|a, b| {
+    for mut keys in by_user.into_values() {
+        keys.sort_unstable_by(|a, b| {
             (sessions[b.as_str()].created, b.as_str())
                 .cmp(&(sessions[a.as_str()].created, a.as_str()))
         });

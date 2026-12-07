@@ -24,6 +24,32 @@ pub(crate) fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// What `path` resolves to at stat() time.
+#[derive(Debug)]
+pub(crate) enum Presence {
+    Present,
+    Missing,
+    DanglingSymlink,
+}
+
+/// stat()s `path`: `NotFound` with an existing link itself means the link
+/// dangles; `NotFound` alone means truly absent. Any other stat error —
+/// EACCES into an unreadable directory, an ELOOP link cycle — is NOT a
+/// dangling link and comes back as Err.
+pub(crate) fn presence(path: &Path) -> std::io::Result<Presence> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(Presence::Present),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                Ok(Presence::DanglingSymlink)
+            } else {
+                Ok(Presence::Missing)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// fsync a directory so a file creation or rename in it is crash-durable.
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
     std::fs::File::open(dir)
@@ -39,11 +65,15 @@ pub(crate) fn write_private_atomic(path: &Path, contents: &str) -> Result<(), St
     // following it, so this is not a write-through hazard — but a dangling
     // symlink here is almost certainly a misconfiguration; refuse rather
     // than silently replace the link.
-    if !path.exists() && std::fs::symlink_metadata(path).is_ok() {
-        return Err(format!(
-            "{} is a dangling symlink; refusing to replace it",
-            path.display()
-        ));
+    match presence(path) {
+        Ok(Presence::DanglingSymlink) => {
+            return Err(format!(
+                "{} is a dangling symlink; refusing to replace it",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(format!("cannot access {}: {e}", path.display())),
     }
     let dir = parent_dir(path);
     let name = path
@@ -82,9 +112,13 @@ pub(crate) fn write_private_atomic(path: &Path, contents: &str) -> Result<(), St
 }
 
 /// The one content line of a credential file: no leading/trailing blank
-/// lines, nothing after the first line terminator.
+/// lines, nothing after the first line terminator — at most ONE `\n` or
+/// `\r\n` terminator is stripped, so `"x\n\n"` is not a single line.
 pub(crate) fn single_line(text: &str) -> Result<&str, String> {
-    let line = text.trim_end_matches(['\r', '\n']);
+    let line = match text.strip_suffix('\n') {
+        Some(l) => l.strip_suffix('\r').unwrap_or(l),
+        None => text,
+    };
     if line.is_empty() {
         return Err("file is empty".into());
     }
@@ -112,4 +146,60 @@ pub(crate) fn write_monitor_file(path: &Path, phrase: &str) -> Result<(), String
     }
     let phc = users::hash_phrase(phrase).map_err(|e| e.to_string())?;
     write_private_atomic(path, &format!("{phc}\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> crate::test_support::TempDir {
+        crate::test_support::TempDir::new("pfile")
+    }
+
+    #[test]
+    fn presence_cases() {
+        let dir = temp_dir();
+        let file = dir.join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(matches!(presence(&file), Ok(Presence::Present)));
+        assert!(matches!(presence(&dir.join("nope")), Ok(Presence::Missing)));
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("dangling")).unwrap();
+        assert!(matches!(
+            presence(&dir.join("dangling")),
+            Ok(Presence::DanglingSymlink)
+        ));
+        // A link cycle fails stat() with ELOOP — not a dangling link.
+        std::os::unix::fs::symlink(dir.join("cycle"), dir.join("cycle")).unwrap();
+        let err = presence(&dir.join("cycle")).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+    }
+
+    #[test]
+    fn single_line_cases() {
+        for ok in ["x", "x\n", "x\r\n", "x y\n"] {
+            let want = ok.trim_end_matches(['\r', '\n']);
+            assert_eq!(single_line(ok).unwrap(), want, "{ok:?}");
+        }
+        for (bad, needle) in [
+            ("x\n\n", "single line"),
+            ("x\ny\n", "single line"),
+            ("x\ry\n", "single line"),
+            ("\n", "empty"),
+            ("\r\n", "empty"),
+            ("", "empty"),
+        ] {
+            assert!(single_line(bad).unwrap_err().contains(needle), "{bad:?}");
+        }
+    }
+
+    /// A link cycle is an access error, not "dangling symlink".
+    #[test]
+    fn write_private_atomic_link_cycle() {
+        let dir = temp_dir();
+        let path = dir.join("cycle");
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let err = write_private_atomic(&path, "x").unwrap_err();
+        assert!(err.contains("cannot access"), "{err}");
+        assert!(!err.contains("dangling"), "{err}");
+    }
 }

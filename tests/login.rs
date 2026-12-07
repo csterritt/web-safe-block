@@ -448,6 +448,115 @@ async fn cross_site_posts_rejected() {
     assert_eq!(resp.status(), 303);
 }
 
+/// Cross-site POSTs are rejected on their headers alone, before the
+/// login body is buffered: a wrong Content-Type, a missing field, or a
+/// body that never arrives all get a prompt 403 (forbidden event), not
+/// 415/422/408.
+// The stalled raw socket and the monitor drain block; give the runtime
+// another worker so the server keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_site_post_rejected_before_body() {
+    let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;
+    let (proxy, monitor_addr) = spawn_proxy_with_monitor(&upstream, 100).await;
+    let base = format!("http://{proxy}");
+    let client = client();
+
+    // Non-form Content-Type or a JSON/missing field body: 403, not
+    // 415/422 — the body is never parsed.
+    for (ct, body) in [
+        ("text/plain", "user=alice&phrase=x"),
+        ("application/json", "{\"user\":\"alice\"}"),
+    ] {
+        let resp = client
+            .post(format!("{base}/__wsb/login"))
+            .header(header::CONTENT_TYPE, ct)
+            .header("sec-fetch-site", "cross-site")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{ct}");
+        assert_eq!(resp.text().await.unwrap(), "Forbidden");
+    }
+
+    // A cross-site POST whose body never arrives gets 403 promptly —
+    // far under the request_body_timeout a buffered body would get.
+    use std::io::Read;
+    let mut s = std::net::TcpStream::connect(proxy).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(
+        format!(
+            "POST /__wsb/login HTTP/1.1\r\nHost: {proxy}\r\n\
+             Sec-Fetch-Site: cross-site\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: 100\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let mut response = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+        }
+        if String::from_utf8_lossy(&response).contains("\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(
+        t.elapsed() < Duration::from_secs(4),
+        "cross-site stall was not rejected promptly: {:?}",
+        t.elapsed()
+    );
+
+    // The rejections are recorded as forbidden, not a body-error `other`.
+    let m = MonitorClient::connect(monitor_addr);
+    let forbidden: u64 = m
+        .daily
+        .iter()
+        .map(|d| d["counts"]["forbidden"].as_u64().unwrap_or(0))
+        .sum();
+    assert!(forbidden >= 3, "daily: {:?}", m.daily);
+
+    // The login and logout redirects carry Set-Cookie and must not be
+    // cached.
+    let resp = client
+        .post(format!("{base}/__wsb/login"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", "same-origin")
+        .body("user=alice&phrase=Correct-Horse-Battery-42&next=%2F")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 303);
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let cookie = set_cookie_values(&resp)[0]
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let resp = client
+        .post(format!("{base}/__wsb/logout"))
+        .header(header::COOKIE, cookie)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 303);
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+}
+
 #[tokio::test]
 async fn login_get_redirects_and_body_limit() {
     let upstream = spawn_upstream(Arc::new(AtomicUsize::new(0))).await;

@@ -5,10 +5,11 @@
 //! The bounded event queue: overwrite-oldest, with dropped accounting.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::util::{LockExt, rfc3339};
+use crate::util::{LockExt, rfc3339_secs};
 
 use super::Event;
 #[cfg(test)]
@@ -81,7 +82,7 @@ impl EventQueue {
     pub fn push(&self, mut ev: Event) {
         let mut inner = self.inner.lock_or_recover();
         let now = (self.clock)();
-        ev.time = rfc3339(UNIX_EPOCH + Duration::from_secs(now));
+        ev.time = rfc3339_secs(now);
         inner.next_seq += 1;
         ev.seq = inner.next_seq;
         inner.daily.record(now, ev.kind, &ev.path);
@@ -112,10 +113,23 @@ impl EventQueue {
     /// is *not* cleared here: an unacknowledged notice is never lost to a
     /// failed write.
     pub fn pending(&self, timeout: Duration) -> (Vec<Event>, u64) {
+        self.pending_or_stop(timeout, &AtomicBool::new(false))
+    }
+
+    /// `pending` that also returns (empty) once `stop` is set: the flag
+    /// is checked under the lock in the wait predicate, so a `wake`
+    /// after the flag was stored cannot be lost to a recheck race.
+    pub(super) fn pending_or_stop(
+        &self,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> (Vec<Event>, u64) {
         let inner = self.inner.lock_or_recover();
         let (mut inner, _) = self
             .ready
-            .wait_timeout_while(inner, timeout, |i| i.events.is_empty() && i.dropped == 0)
+            .wait_timeout_while(inner, timeout, |i| {
+                i.events.is_empty() && i.dropped == 0 && !stop.load(Ordering::SeqCst)
+            })
             .unwrap_or_else(|e| e.into_inner());
         let dropped = inner.dropped;
         let batch: Vec<Event> = inner.events.iter().take(MAX_BATCH).cloned().collect();
@@ -123,6 +137,14 @@ impl EventQueue {
             inner.sent_up_to = last.seq;
         }
         (batch, dropped)
+    }
+
+    /// Wake every waiter in `pending_or_stop` so it re-checks its stop
+    /// flag. The lock is taken first: a waiter that saw the flag clear
+    /// under the lock has registered for this notify before it runs.
+    pub(super) fn wake(&self) {
+        drop(self.inner.lock_or_recover());
+        self.ready.notify_all();
     }
 
     /// Acknowledge what was written to the monitor: remove all events with
@@ -429,6 +451,18 @@ mod tests {
         let q = EventQueue::with_clock(10, clk);
         q.push(ev("/x"));
         assert_eq!(q.pending(Duration::ZERO).0[0].time, "2024-10-04T01:00:00Z");
+    }
+
+    /// A clock reading past SystemTime's range must not panic `push`
+    /// (which also runs inside PendingEvent::drop during unwinding).
+    #[test]
+    fn push_survives_extreme_clock() {
+        let q = EventQueue::with_clock(10, || u64::MAX);
+        q.push(ev("/x"));
+        let time = q.pending(Duration::ZERO).0[0].time.clone();
+        assert!(time.ends_with('Z'), "{time}");
+        let (_, today) = q.daily_report();
+        assert_eq!(today, u64::MAX / 86_400);
     }
 
     #[test]

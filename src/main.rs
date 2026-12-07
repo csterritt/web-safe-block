@@ -29,7 +29,7 @@ The config file defaults to ./config.toml.";
 
 fn main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    if wants_help(&args) {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
@@ -83,6 +83,20 @@ fn parse_args(
         positional.next()?,
         positional.next(),
     ))
+}
+
+/// Whether the args ask for help. The value after `-c` is a path, never
+/// a flag, so `-c -h serve` names a config file literally called `-h`.
+fn wants_help(args: &[std::ffi::OsString]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-c" {
+            args.next();
+        } else if arg == "-h" || arg == "--help" {
+            return true;
+        }
+    }
+    false
 }
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
@@ -150,8 +164,14 @@ fn list_users(settings: Settings) -> ExitCode {
     };
     match users::list_users(&conn) {
         Ok(users) => {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
             for name in users {
-                println!("{name}");
+                // A closed consumer (e.g. `| head -1`) is a quiet
+                // failure, not a panic.
+                if writeln!(out, "{name}").is_err() {
+                    return ExitCode::FAILURE;
+                }
             }
             ExitCode::SUCCESS
         }
@@ -189,12 +209,15 @@ fn read_line_from(r: &mut impl std::io::Read) -> Result<zeroize::Zeroizing<Strin
     if buf.len() > 1024 {
         return Err("pass phrase line longer than 1024 bytes".into());
     }
-    let line =
-        std::str::from_utf8(&buf).map_err(|_| "pass phrase line is not UTF-8".to_string())?;
+    let line = String::from_utf8(std::mem::take(&mut *buf)).map_err(|e| {
+        // The copy in the error holds the secret bytes: zeroize it.
+        drop(zeroize::Zeroizing::new(e.into_bytes()));
+        "pass phrase line is not UTF-8".to_string()
+    })?;
     if line.is_empty() {
         return Err("empty pass phrase".into());
     }
-    Ok(zeroize::Zeroizing::new(line.to_string()))
+    Ok(zeroize::Zeroizing::new(line))
 }
 
 fn set_monitor_passphrase(settings: Settings) -> ExitCode {
@@ -227,17 +250,27 @@ fn set_monitor_passphrase(settings: Settings) -> ExitCode {
     }
 }
 
-/// Generate a fresh random edge secret, store its digest, and print the
-/// secret once: the operator copies it into the CDN edge configuration
-/// (Cloudflare Transform Rule) as the X-WSB-Edge-Auth header value. Only
-/// the SHA-256 digest is kept on disk, so the secret cannot be recovered
-/// from the file later — but at 256 bits it does not need protection from
-/// offline guessing the way a human-chosen phrase would.
+/// Generate a fresh random edge secret, print it once, and store only
+/// its digest: the operator copies the secret into the CDN edge
+/// configuration (Cloudflare Transform Rule) as the X-WSB-Edge-Auth
+/// header value. Print comes first — a secret that was stored but never
+/// shown would have to be rotated blind. Only the SHA-256 digest is kept
+/// on disk, so the secret cannot be recovered from the file later — but
+/// at 256 bits it does not need protection from offline guessing the way
+/// a human-chosen phrase would.
 fn generate_edge_secret(settings: Settings) -> ExitCode {
+    use std::io::Write;
     let secret = web_safe_block::edge_auth::generate_secret();
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "{secret}")
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return fail("cannot print the edge secret; nothing was stored");
+    }
+    drop(out);
     match web_safe_block::edge_auth::write_secret_file(&settings.edge_secret_path, &secret) {
         Ok(()) => {
-            println!("{secret}");
             eprintln!(
                 "web-safe-block: wrote edge secret digest to {}; restart serve to use it.\n\
                  The secret above is shown once: copy it into your CDN edge configuration\n\
@@ -246,7 +279,9 @@ fn generate_edge_secret(settings: Settings) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Err(e) => fail(e),
+        Err(e) => fail(format!(
+            "{e}; the printed secret was NOT saved and must not be used"
+        )),
     }
 }
 
@@ -368,8 +403,12 @@ fn read_monitor_phrase(prompt: &str) -> Result<zeroize::Zeroizing<String>, Strin
 
 /// Signal handling scoped to the pass-phrase prompt: while echo is off a
 /// fatal signal restores the TTY termios before dying with its previous
-/// disposition. The captured state lives in statics written before any
-/// handler is installed, and nothing stays installed after the prompt.
+/// disposition. The captured state lives in statics that are fully
+/// written before any handler is installed, and nothing stays installed
+/// after the prompt. Prompting is single-threaded (the CLI has no other
+/// threads at that point), so a per-thread pthread_sigmask around
+/// install/restore closes the window where a signal could meet a
+/// half-installed handler.
 mod prompt_signals {
     use std::cell::UnsafeCell;
 
@@ -377,8 +416,8 @@ mod prompt_signals {
     const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
     /// A static cell shared with the signal handler. Values are written
-    /// before any handler is installed and only read by the handler (and
-    /// `restore`, after they can no longer run) — see `install`.
+    /// with SIGNALS blocked, before their handlers can run, and only
+    /// read by the handler (and `restore`, again with SIGNALS blocked).
     struct Slot<T>(UnsafeCell<T>);
     unsafe impl<T> Sync for Slot<T> {}
 
@@ -391,15 +430,28 @@ mod prompt_signals {
     static PREV: [Slot<Option<libc::sigaction>>; SIGNALS.len()] =
         [const { Slot(UnsafeCell::new(None)) }; 4];
 
+    /// The thread's errno cell (Linux and macOS spell it differently).
+    #[cfg(target_os = "macos")]
+    unsafe fn errno() -> *mut libc::c_int {
+        unsafe { libc::__error() }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn errno() -> *mut libc::c_int {
+        unsafe { libc::__errno_location() }
+    }
+
     /// Restore the saved termios, put back the signal's previous
     /// disposition and re-raise it: the signal is blocked inside the
     /// handler, so it is delivered with the old disposition on return and
     /// the process dies exactly as it would have without a handler.
     ///
     /// Async-signal safety: tcsetattr, sigaction and raise are all on the
-    /// POSIX async-signal-safe list, and the statics are only read here.
+    /// POSIX async-signal-safe list, the statics are only read here, and
+    /// errno is saved on entry and restored before the final raise so a
+    /// previous custom handler that returns never sees a clobbered errno.
     extern "C" fn handle(sig: libc::c_int) {
         unsafe {
+            let saved_errno = *errno();
             if let Some(t) = &*ORIG_TERMIOS.0.get() {
                 libc::tcsetattr(0, libc::TCSANOW, t);
             }
@@ -417,32 +469,52 @@ mod prompt_signals {
                     0
                 }
             };
+            *errno() = saved_errno;
             libc::raise(sig);
+        }
+    }
+
+    /// The set of all four SIGNALS: blocked during install/restore and
+    /// in sa_mask, so handle() is never re-entered by another of them.
+    fn signal_set() -> libc::sigset_t {
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut set);
+            for &sig in &SIGNALS {
+                libc::sigaddset(&raw mut set, sig);
+            }
+            set
         }
     }
 
     /// Save `termios` and install the handler for each signal whose
     /// current disposition is not SIG_IGN (an ignored signal needs no
-    /// restore). Async-signal safety: both slots are fully written
-    /// before any handler can run.
+    /// restore). Async-signal safety: SIGNALS are blocked for the whole
+    /// install, and each slot is fully written before its handler is
+    /// installed, so no handler can run on a half-written slot.
     pub(super) fn install(termios: &libc::termios) {
         unsafe {
+            let mask = signal_set();
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, &raw mut old);
             *ORIG_TERMIOS.0.get() = Some(*termios);
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handle as *const () as usize;
-            libc::sigemptyset(&raw mut sa.sa_mask);
+            sa.sa_mask = mask;
             for (i, &sig) in SIGNALS.iter().enumerate() {
                 let mut prev: libc::sigaction = std::mem::zeroed();
                 if libc::sigaction(sig, std::ptr::null(), &raw mut prev) != 0 {
                     continue;
                 }
-                if prev.sa_sigaction == libc::SIG_IGN {
+                if prev.sa_flags & libc::SA_SIGINFO == 0 && prev.sa_sigaction == libc::SIG_IGN {
                     continue;
                 }
-                if libc::sigaction(sig, &raw const sa, std::ptr::null_mut()) == 0 {
-                    *PREV[i].0.get() = Some(prev);
+                *PREV[i].0.get() = Some(prev);
+                if libc::sigaction(sig, &raw const sa, std::ptr::null_mut()) != 0 {
+                    *PREV[i].0.get() = None;
                 }
             }
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut());
         }
     }
 
@@ -450,6 +522,9 @@ mod prompt_signals {
     /// installed after the prompt.
     pub(super) fn restore() {
         unsafe {
+            let mask = signal_set();
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, &raw mut old);
             for (i, &sig) in SIGNALS.iter().enumerate() {
                 // Put the disposition back before clearing the slot, so a
                 // signal arriving in between still finds it.
@@ -458,6 +533,8 @@ mod prompt_signals {
                     *PREV[i].0.get() = None;
                 }
             }
+            *ORIG_TERMIOS.0.get() = None;
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut());
         }
     }
 }
@@ -692,6 +769,19 @@ mod tests {
             parse_args(["-c".into(), bad, "serve".into()].into_iter()),
             Some((want, "serve".to_string(), None))
         );
+    }
+
+    #[test]
+    fn wants_help_cases() {
+        let args = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert!(wants_help(&args(&["-h"])));
+        assert!(wants_help(&args(&["--help"])));
+        assert!(wants_help(&args(&["serve", "-h"])));
+        // The value after -c is a config path, never a flag.
+        assert!(!wants_help(&args(&["-c", "-h", "serve"])));
+        assert!(!wants_help(&args(&["-c", "--help"])));
+        assert!(!wants_help(&args(&["serve"])));
+        assert!(wants_help(&args(&["-c", "x.toml", "--help"])));
     }
 
     #[test]

@@ -866,8 +866,8 @@ mod tests {
         assert!(b.frame().await.is_none());
     }
 
-    /// An error frame ends the request body for good (the 9.5b fix
-    /// applied here too).
+    /// An error frame ends the request body for good: later frames are
+    /// not read and the stream reports ended.
     #[tokio::test]
     async fn request_body_error_ends_stream() {
         let (_tx, rx) = tokio::sync::oneshot::channel();

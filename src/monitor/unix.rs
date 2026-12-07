@@ -54,19 +54,22 @@ pub(crate) fn bind_unix_monitor(path: &Path) -> io::Result<(UnixMonitorListener,
     let mut lock_name = std::ffi::OsString::from(".");
     lock_name.push(name);
     let lockdir = parent.join(lock_name);
-    // The socket is first bound at lockdir/s — three bytes longer than
-    // the configured path — and must fit sockaddr_un.sun_path with room
-    // for its NUL terminator.
+    // The socket is first bound at lockdir/s — the `.`-prefixed lock dir
+    // plus `/s` makes it longer than the configured path (by 2 more when
+    // the path is a bare name, whose `.` parent adds a `./` prefix) — and
+    // must fit sockaddr_un.sun_path with room for its NUL terminator.
     const SUN_PATH_MAX: usize = std::mem::size_of::<libc::sockaddr_un>()
         - std::mem::offset_of!(libc::sockaddr_un, sun_path);
     let tmp = lockdir.join("s");
-    if tmp.as_os_str().as_encoded_bytes().len() >= SUN_PATH_MAX {
+    let tmp_len = tmp.as_os_str().as_encoded_bytes().len();
+    if tmp_len >= SUN_PATH_MAX {
+        let extra = tmp_len - path.as_os_str().as_encoded_bytes().len();
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             format!(
-                "monitor socket path {} is too long: at most {} bytes (the socket is first bound at {}, 3 bytes longer)",
+                "monitor socket path {} is too long: at most {} bytes (the socket is first bound at {}, {extra} bytes longer)",
                 path.display(),
-                SUN_PATH_MAX - 4,
+                SUN_PATH_MAX - 1 - extra,
                 tmp.display()
             ),
         ));
@@ -243,15 +246,11 @@ fn lock_attempt(path: &Path, lockdir: &Path) -> Result<std::fs::File, LockRace> 
 
     match std::fs::DirBuilder::new().mode(0o700).create(lockdir) {
         Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            // Crash litter is fine only if it is a real directory; the
-            // flag-guarded open is the check.
-            if let Err(e) = open_lockdir() {
-                return Err(open_race(e));
-            }
-        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => return Err(LockRace::Fatal(e)),
     }
+    // Crash litter is fine only if it is a real directory; the
+    // flag-guarded open is the check.
     let f = match open_lockdir() {
         Ok(f) => f,
         Err(e) => return Err(open_race(e)),
@@ -554,6 +553,13 @@ mod unix_tests {
         // Nothing was bound or left behind.
         assert!(!path.exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // A bare relative name reports its own longer temp path: its `.`
+        // parent adds a "./" prefix too. Errors before touching the fs.
+        let name = "x".repeat(103);
+        let bare = std::path::Path::new(name.as_str());
+        let err = bind_monitor(&unix_addr(bare)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+        assert!(err.to_string().contains("5 bytes longer"), "{err}");
     }
 
     #[test]

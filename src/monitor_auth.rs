@@ -51,15 +51,22 @@ pub struct MonitorAuth {
 }
 
 impl MonitorAuth {
-    /// Load the pass phrase file: `Ok(None)` when it does not exist, `Err`
-    /// when it is malformed.
+    /// Load the pass phrase file: `Ok(None)` when it does not exist —
+    /// unless it is a dangling symlink, which is never silently treated as
+    /// absent — `Err` when it is malformed.
     pub fn load(
         path: &Path,
         hash_slot: Arc<tokio::sync::Mutex<()>>,
     ) -> Result<Option<MonitorAuth>, String> {
+        use crate::passphrase_file::{Presence, presence};
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if matches!(presence(path), Ok(Presence::DanglingSymlink)) {
+                    return Err(format!("{} is a dangling symlink", path.display()));
+                }
+                return Ok(None);
+            }
             Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
         };
         users::warn_if_files_exposed(&[path.to_path_buf()]);
@@ -165,6 +172,17 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A dangling symlink fails closed rather than disabling auth.
+    #[test]
+    fn load_dangling_symlink_is_err() {
+        let dir = temp_dir();
+        let path = dir.join(MONITOR_PASSPHRASE_FILE);
+        std::os::unix::fs::symlink(dir.join("gone"), &path).unwrap();
+        let err = MonitorAuth::load(&path, slot()).unwrap_err();
+        assert!(err.contains("dangling symlink"), "{err}");
+        assert!(err.contains(MONITOR_PASSPHRASE_FILE), "{err}");
     }
 
     /// A syntactically valid PHC string; the salt and hash bytes are

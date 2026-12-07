@@ -214,6 +214,9 @@ impl AppState {
             Upstream::Http(_) => {
                 let mut connector = HttpConnector::new();
                 connector.set_connect_timeout(Some(config.limits.upstream_connect_timeout));
+                // Match the server side (server.rs): Nagle plus delayed
+                // ACK would stall a headers/small-body write split ~40ms.
+                connector.set_nodelay(true);
                 UpstreamClient::Tcp(builder().build(StallConnector::new(connector, stall)))
             }
             Upstream::Unix(path) => {

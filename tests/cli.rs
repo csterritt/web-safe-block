@@ -354,6 +354,33 @@ fn cli_dangling_symlink_users_db() {
     assert!(!target.exists(), "symlink target must not be created");
 }
 
+/// A dangling `monitor-passphrase` symlink fails serve at startup on the
+/// default unix monitor — never silently disables monitor auth.
+#[test]
+fn cli_dangling_symlink_monitor_passphrase() {
+    use web_safe_block::monitor_auth::MONITOR_PASSPHRASE_FILE;
+    let dir = config_dir();
+    assert!(
+        run_add_user(&dir, "alice Correct-Horse-Battery-42\n")
+            .status
+            .success()
+    );
+    edit_config(
+        &dir.join("config.toml"),
+        "listen_addr",
+        "listen_addr = \"127.0.0.1:0\"",
+    );
+    std::os::unix::fs::symlink(
+        dir.join("no-such-target"),
+        dir.join(MONITOR_PASSPHRASE_FILE),
+    )
+    .unwrap();
+    let out = bin().arg("serve").current_dir(&dir).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("dangling symlink"), "stderr: {stderr}");
+}
+
 #[test]
 fn cli_db_file_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -482,6 +509,13 @@ fn cli_unix_monitor_warns_on_writable_dir() {
             .success()
     );
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    // Other tests run serve in parallel; do not collide on the default
+    // listen port.
+    edit_config(
+        &dir.join("config.toml"),
+        "listen_addr",
+        "listen_addr = \"127.0.0.1:0\"",
+    );
     let mut child = bin()
         .arg("serve")
         .current_dir(&dir)
@@ -619,4 +653,181 @@ fn cli_monitor_tcp() {
         "stderr: {}",
         String::from_utf8_lossy(&out1.stderr)
     );
+}
+
+/// `set-monitor-passphrase` on a real PTY: the prompt goes to stderr with
+/// echo off, a mismatched repeat is refused without writing the file, and
+/// SIGINT at the prompt dies by the signal with the termios restored.
+mod pty {
+    use super::*;
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use web_safe_block::monitor_auth::MONITOR_PASSPHRASE_FILE;
+
+    /// The spawned child, its pty master, and its stderr drained into a
+    /// buffer a test can poll for prompt text.
+    struct PtyChild {
+        child: std::process::Child,
+        master: File,
+        err: Arc<Mutex<Vec<u8>>>,
+        /// Reads stderr until the pipe closes (child exit); joined before
+        /// asserting on the buffered text so nothing is in flight.
+        err_thread: std::thread::JoinHandle<()>,
+    }
+
+    fn spawn_on_pty(dir: &std::path::Path) -> PtyChild {
+        let (mut master_fd, mut slave_fd) = (0, 0);
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+        let master = unsafe { File::from_raw_fd(master_fd) };
+        let slave = unsafe { File::from_raw_fd(slave_fd) };
+        // Reads on the master are probes, not waits: never block on them.
+        unsafe {
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        }
+        let mut child = bin()
+            .arg("set-monitor-passphrase")
+            .current_dir(dir)
+            .stdin(Stdio::from(slave))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let err = Arc::new(Mutex::new(Vec::new()));
+        let err2 = err.clone();
+        let mut pipe = child.stderr.take().unwrap();
+        let err_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                err2.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        PtyChild {
+            child,
+            master,
+            err,
+            err_thread,
+        }
+    }
+
+    /// Wait until the child's stderr shows `needle` — the prompt is
+    /// printed only after echo is turned off, so typing now is safe.
+    fn wait_for_prompt(p: &PtyChild, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if String::from_utf8_lossy(&p.err.lock().unwrap()).contains(needle) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "prompt {needle:?} never appeared; stderr so far: {:?}",
+                String::from_utf8_lossy(&p.err.lock().unwrap())
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "child did not exit in 10s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Everything the pty master received (nonblocking): with echo off,
+    /// typed input must not be in it.
+    fn master_output(p: &PtyChild) -> String {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match (&p.master).read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    #[test]
+    fn cli_tty_passphrase_echo_off() {
+        let dir = config_dir();
+        let mut p = spawn_on_pty(&dir);
+        wait_for_prompt(&p, "monitor pass phrase: ");
+        p.master
+            .write_all(format!("{MONITOR_PHRASE}\n").as_bytes())
+            .unwrap();
+        wait_for_prompt(&p, "repeat monitor pass phrase: ");
+        p.master
+            .write_all(format!("{MONITOR_PHRASE}\n").as_bytes())
+            .unwrap();
+        let status = wait_exit(&mut p.child);
+        assert!(status.success(), "{status:?}");
+        assert!(dir.join(MONITOR_PASSPHRASE_FILE).exists());
+        let echoed = master_output(&p);
+        assert!(
+            !echoed.contains(MONITOR_PHRASE),
+            "phrase was echoed to the terminal: {echoed:?}"
+        );
+    }
+
+    #[test]
+    fn cli_tty_passphrase_mismatch() {
+        let dir = config_dir();
+        let mut p = spawn_on_pty(&dir);
+        wait_for_prompt(&p, "monitor pass phrase: ");
+        p.master
+            .write_all(format!("{MONITOR_PHRASE}\n").as_bytes())
+            .unwrap();
+        wait_for_prompt(&p, "repeat monitor pass phrase: ");
+        p.master
+            .write_all(b"a different phrase entirely 55!\n")
+            .unwrap();
+        let status = wait_exit(&mut p.child);
+        assert_eq!(status.code(), Some(1), "{status:?}");
+        // The drain thread exits at pipe EOF after the child dies; join it
+        // before asserting on the buffer (its last append may lag wait()).
+        p.err_thread.join().unwrap();
+        let stderr = String::from_utf8_lossy(&p.err.lock().unwrap()).to_string();
+        assert!(stderr.contains("pass phrases do not match"), "{stderr}");
+        assert!(!dir.join(MONITOR_PASSPHRASE_FILE).exists());
+    }
+
+    #[test]
+    fn cli_tty_passphrase_sigint_restores_termios() {
+        let dir = config_dir();
+        let mut p = spawn_on_pty(&dir);
+        wait_for_prompt(&p, "monitor pass phrase: ");
+        unsafe { libc::kill(p.child.id() as i32, libc::SIGINT) };
+        let status = wait_exit(&mut p.child);
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGINT),
+            "expected death by SIGINT, got {status:?}"
+        );
+        // The handler restored the saved termios before re-raising: the
+        // pty shows ECHO on again (the master reports the pty's termios).
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(p.master.as_raw_fd(), &mut t) }, 0);
+        assert_ne!(t.c_lflag & libc::ECHO, 0, "echo was not restored");
+        assert!(!dir.join(MONITOR_PASSPHRASE_FILE).exists());
+    }
 }

@@ -122,7 +122,8 @@ impl EdgeAuth {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if std::fs::symlink_metadata(path).is_ok() {
+                use crate::passphrase_file::{Presence, presence};
+                if matches!(presence(path), Ok(Presence::DanglingSymlink)) {
                     return Err(format!("{} is a dangling symlink", path.display()));
                 }
                 return Ok(EdgeAuth {

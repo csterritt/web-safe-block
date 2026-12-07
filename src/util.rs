@@ -380,7 +380,7 @@ pub(crate) fn clear_cookie_header(secure: bool) -> String {
 }
 
 /// The client IP: `CF-Connecting-IP` when the request's edge authentication
-/// trusts it (a matching edge header, or — without a passphrase file — a
+/// trusts it (a matching edge header, or — without an edge secret file — a
 /// loopback peer such as a local cloudflared) and it parses, else the TCP
 /// peer. More than one
 /// `CF-Connecting-IP` value is ambiguous and fails closed to the peer.
@@ -495,11 +495,13 @@ pub(crate) fn cross_site(headers: &HeaderMap, secure: bool) -> bool {
                     80
                 };
                 let same_site = match (
-                    u.authority().and_then(|a| authority_parts(a.as_str())),
+                    u.authority()
+                        .filter(|a| valid_authority(a.as_str()))
+                        .and_then(|a| authority_parts(a.as_str())),
                     authority_parts(host.trim()),
                 ) {
                     (Some((ah, ap)), Some((hh, hp))) => {
-                        ah.eq_ignore_ascii_case(hh)
+                        same_host(ah, hh)
                             && ap.unwrap_or(default_port) == hp.unwrap_or(default_port)
                     }
                     _ => false,
@@ -516,17 +518,27 @@ pub(crate) fn cross_site(headers: &HeaderMap, secure: bool) -> bool {
 /// Used by cross_site, which compares the already-validated Host header
 /// with an Origin's authority — both are well-formed by then.
 fn authority_parts(s: &str) -> Option<(&str, Option<u16>)> {
+    let port = |p: &str| valid_port(p).then(|| p.parse::<u16>().ok()).flatten();
     if let Some(rest) = s.strip_prefix('[') {
         let (host, rest) = rest.split_once(']')?;
         return match rest.strip_prefix(':') {
-            Some(p) => Some((host, Some(p.parse::<u16>().ok()?))),
+            Some(p) => Some((host, Some(port(p)?))),
             None if rest.is_empty() => Some((host, None)),
             None => None,
         };
     }
     match s.split_once(':') {
-        Some((h, p)) => Some((h, Some(p.parse::<u16>().ok()?))),
+        Some((h, p)) => Some((h, Some(port(p)?))),
         None => Some((s, None)),
+    }
+}
+
+/// Same host? Two IPv6 literals compare by address (non-canonical forms
+/// are equal), anything else compares by text.
+fn same_host(a: &str, b: &str) -> bool {
+    match (a.parse::<Ipv6Addr>(), b.parse::<Ipv6Addr>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.eq_ignore_ascii_case(b),
     }
 }
 
@@ -716,9 +728,11 @@ pub(crate) fn rfc3339_secs(secs: u64) -> String {
 }
 
 /// Format `days` (days since the Unix epoch) as `YYYY-MM-DD`. Never
-/// panics.
+/// panics: inputs above the days-in-u64-seconds ceiling clamp to it
+/// (the domain is days derived from u64 seconds, like `rfc3339_secs`),
+/// so the i64 cast can never wrap.
 pub(crate) fn ymd(days: u64) -> String {
-    let (y, m, d) = civil_from_days(days as i64);
+    let (y, m, d) = civil_from_days(days.min(u64::MAX / 86_400) as i64);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
@@ -1089,6 +1103,20 @@ mod tests {
     }
 
     #[test]
+    fn authority_parts_cases() {
+        // An invalid port rejects the whole authority, not just the port.
+        assert_eq!(authority_parts("example.com:+443"), None);
+        assert_eq!(authority_parts("[::1]:+80"), None);
+        assert_eq!(
+            authority_parts("example.com:443"),
+            Some(("example.com", Some(443)))
+        );
+        assert_eq!(authority_parts("example.com"), Some(("example.com", None)));
+        assert_eq!(authority_parts("[::1]"), Some(("::1", None)));
+        assert_eq!(authority_parts("[::1]:80"), Some(("::1", Some(80))));
+    }
+
+    #[test]
     fn cross_site_cases() {
         let h = |pairs: &[(&str, &str)]| {
             let mut m = HeaderMap::new();
@@ -1181,6 +1209,30 @@ mod tests {
                 "{tail}"
             );
         }
+        // Malformed authorities are cross-site: a signed port parses as
+        // u16 but fails valid_port, and userinfo fails valid_authority.
+        assert!(cross_site(
+            &h(&[
+                ("origin", "https://example.com:+443"),
+                ("host", "example.com")
+            ]),
+            true
+        ));
+        assert!(cross_site(
+            &h(&[
+                ("origin", "https://user@example.com"),
+                ("host", "example.com")
+            ]),
+            true
+        ));
+        // Equivalent non-canonical IPv6 literals are same-site.
+        assert!(!cross_site(
+            &h(&[
+                ("origin", "http://[::1]:8080"),
+                ("host", "[0:0:0:0:0:0:0:1]:8080")
+            ]),
+            false
+        ));
         assert!(cross_site(&h(&[]), false));
         assert!(cross_site(&h(&[("host", "example.com")]), true));
         // Secure (https) deployment: an http Origin is cross-site.
@@ -1535,8 +1587,10 @@ mod tests {
         assert!(s.ends_with('Z'), "{s}");
         let y: i64 = s.split('-').next().unwrap().parse().unwrap();
         assert!(y > 9999, "{s}");
-        let d = ymd(u64::MAX); // wraps: day -1 is 1969-12-31 — no panic
-        assert_eq!(d, "1969-12-31");
+        // Out-of-domain days clamp to the u64-seconds ceiling, never wrap.
+        let d = ymd(u64::MAX);
+        assert_eq!(d, ymd(u64::MAX / 86_400));
+        assert!(!d.starts_with("1969"), "{d}");
         let d = ymd(1_000_000_000_000);
         let y: i64 = d.split('-').next().unwrap().parse().unwrap();
         assert!(y > 9999, "{d}");

@@ -106,6 +106,8 @@ pub(crate) async fn login(
     let phrase = Zeroizing::new(std::mem::take(&mut form.phrase));
     let slot = slot.map(|Extension(s)| s).unwrap_or_default();
     let next = sanitize_next(&form.next);
+    // The route layer rejects cross-site POSTs before the body is read;
+    // this stays as a backstop.
     if cross_site(&headers, state.config.cookie_secure) {
         return forbidden();
     }
@@ -282,7 +284,11 @@ pub(crate) async fn login(
         }
         Ok((Ok(Some(user)), reservation, hold)) => {
             let token = new_token();
-            let expires = SystemTime::now() + state.config.session_ttl;
+            // A library caller can pass any ttl; an unrepresentable expiry
+            // is a 500, not a panic — and not a login failure.
+            let Some(expires) = SystemTime::now().checked_add(state.config.session_ttl) else {
+                return login_error(&state.config.front_page_message, &next);
+            };
             // Serialize the session write: memory and the database must never
             // disagree about which sessions exist, and `created` stamps must
             // be unique and increasing. The owned guard moves into the
@@ -364,6 +370,7 @@ pub(crate) async fn login(
                 header::LOCATION,
                 HeaderValue::from_str(&next).unwrap_or(HeaderValue::from_static("/")),
             );
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             h.insert(
                 header::SET_COOKIE,
                 HeaderValue::from_str(&session_cookie_header(
@@ -417,6 +424,8 @@ pub(crate) async fn logout(
     slot: Option<Extension<EventSlot>>,
     headers: HeaderMap,
 ) -> Response {
+    // The route layer rejects cross-site POSTs on headers alone; this
+    // stays as a backstop.
     if cross_site(&headers, state.config.cookie_secure) {
         return forbidden();
     }
@@ -425,6 +434,7 @@ pub(crate) async fn logout(
         let mut resp = (StatusCode::SEE_OTHER, ()).into_response();
         let h = resp.headers_mut();
         h.insert(header::LOCATION, HeaderValue::from_static("/"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         h.insert(
             header::SET_COOKIE,
             HeaderValue::from_str(&clear_cookie_header(state.config.cookie_secure)).unwrap(),
@@ -659,7 +669,7 @@ mod tests {
     fn pending_slot(events: &Arc<EventQueue>) -> (EventSlot, Arc<PendingEvent>) {
         let p = Arc::new(PendingEvent {
             events: events.clone(),
-            ev: Mutex::new(Event {
+            ev: Mutex::new(Some(Event {
                 seq: 0,
                 time: String::new(),
                 kind: EventKind::Other,
@@ -670,7 +680,7 @@ mod tests {
                 user: None,
                 user_agent: None,
                 truncated: false,
-            }),
+            })),
         });
         (EventSlot(Arc::downgrade(&p)), p)
     }
@@ -695,7 +705,7 @@ mod tests {
         ));
         // Poll until the blocking lookup set the provisional outcome.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while pending.ev.lock().unwrap().kind != EventKind::LoginFailed {
+        while pending.ev.lock().unwrap().as_ref().unwrap().kind != EventKind::LoginFailed {
             assert!(std::time::Instant::now() < deadline, "no provisional");
             tokio::task::yield_now().await;
         }
@@ -782,10 +792,17 @@ mod tests {
             form("alice", "Correct-Horse-Battery-42"),
         ));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        // Wait until the detached save closure holds session_writes. The
-        // guard passes from the future's frame into the spawn_blocking
-        // closure with no await in between, so a short settle guarantees
-        // the holder is the closure — parked on the sessions lock we hold.
+        // Wait until session_writes is held. try_lock().is_err() alone is
+        // not enough: it also fails in the window where the permit was
+        // granted and the task woken but not yet re-polled, and aborting
+        // there drops the future before spawn_blocking — `hold` then
+        // pushes a provisional 499 event and the assertions below fail
+        // loudly. A blocked std-Mutex waiter (the closure parked on the
+        // sessions lock we hold) is not directly observable, so the short
+        // settle lets the woken poll run its synchronous acquire→spawn
+        // segment and the closure reach the sessions lock. If the sleep
+        // were ever too short, the test fails (wrong event kind or none)
+        // rather than passing wrongly.
         while state.session_writes.try_lock().is_ok() {
             assert!(std::time::Instant::now() < deadline, "save never ran");
             tokio::task::yield_now().await;
@@ -887,6 +904,28 @@ mod tests {
         assert_eq!(state.global_failures.lock().unwrap().len(), 0);
     }
 
+    /// A library caller can pass any session_ttl; an unrepresentable
+    /// expiry is a 500 (LoginError), never a panic and never a counted
+    /// failure — the Reservation drops and refunds both ledgers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrepresentable_session_expiry_is_a_500() {
+        let peer: SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let (_dir, mut state) = state_with_alice(Duration::ZERO);
+        Arc::make_mut(&mut state.config).session_ttl = Duration::MAX;
+        let resp = login(
+            State(state.clone()),
+            ConnectInfo(peer),
+            None,
+            None,
+            same_origin(),
+            form("alice", "Correct-Horse-Battery-42"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.failures.lock().unwrap().is_empty());
+        assert_eq!(state.global_failures.lock().unwrap().len(), 0);
+    }
+
     /// A logout with no usable session cookie answers immediately without
     /// taking session_writes or hitting the database.
     #[tokio::test]
@@ -950,13 +989,19 @@ mod tests {
             form("alice", "Correct-Horse-Battery-42"),
         ));
         // Wait until the lookup finished (hash slot released); the future
-        // is then parked on the held session_writes mutex.
+        // is then parked on the held session_writes mutex — its parked
+        // `lock_owned` clone is a fourth strong ref (state, `_writes`'s
+        // owned guard, and `st` in the task make three). It can never
+        // acquire while `_writes` is held, so 4 means parked.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while state.config.hash_slot.try_lock().is_err() {
             assert!(std::time::Instant::now() < deadline, "lookup never ran");
             tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        while Arc::strong_count(&state.session_writes) < 4 {
+            assert!(std::time::Instant::now() < deadline, "never parked");
+            tokio::task::yield_now().await;
+        }
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         drop(pending);
@@ -1012,7 +1057,14 @@ mod tests {
         let st = state.clone();
         let task = tokio::spawn(logout(State(st), Some(Extension(slot)), headers));
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Wait until the future is parked on the mutex we hold: its parked
+        // `lock_owned` clone is a fourth strong ref (state, `writes`'s
+        // owned guard, and `st` in the task make three), and it can never
+        // acquire while `writes` is held.
+        while Arc::strong_count(&state.session_writes) < 4 {
+            assert!(std::time::Instant::now() < deadline, "never parked");
+            tokio::task::yield_now().await;
+        }
         // The pre-check is done and the future is parked on the mutex we
         // hold, so the sessions map is free: take it to pin the delete
         // closure mid-run once it starts.
@@ -1026,6 +1078,15 @@ mod tests {
             }
         };
         drop(writes);
+        // try_lock().is_err() also covers the window where the permit was
+        // granted and the task woken but not yet re-polled; aborting there
+        // drops the future before spawn_blocking and `hold` pushes a
+        // provisional event, which the assertions below reject loudly. A
+        // blocked std-Mutex waiter (the delete closure parked on the
+        // sessions lock we hold) is not directly observable, so the short
+        // settle lets the woken poll run acquire→spawn and the closure
+        // reach the sessions lock; too short a sleep fails, never passes
+        // wrongly.
         while state.session_writes.try_lock().is_ok() {
             assert!(std::time::Instant::now() < deadline, "delete never ran");
             tokio::task::yield_now().await;

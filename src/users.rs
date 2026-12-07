@@ -485,10 +485,10 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
     let cannot_open = |e: rusqlite::Error| format!("cannot open {}: {e}", path.display());
     let hint = "add users with: web-safe-block add-user < users.txt";
     let missing = || format!("no users database at {}; {hint}", path.display());
-    if !path.exists() {
+    match crate::passphrase_file::presence(path) {
         // A dangling symlink still resolves for open(): SQLite would create
         // the (uncontrolled) target, so refuse before touching the file.
-        if std::fs::symlink_metadata(path).is_ok() {
+        Ok(crate::passphrase_file::Presence::DanglingSymlink) => {
             return Err(match kind {
                 OpenKind::Add => format!(
                     "{} is a dangling symlink; refusing to create the database through it",
@@ -497,10 +497,12 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
                 _ => format!("{} is a dangling symlink; {hint}", path.display()),
             });
         }
-        match kind {
+        Ok(crate::passphrase_file::Presence::Missing) => match kind {
             OpenKind::Add => create_private_db(path)?,
             _ => return Err(missing()),
-        }
+        },
+        Ok(crate::passphrase_file::Presence::Present) => {}
+        Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
     }
     warn_if_exposed(path);
     let conn = match kind {
