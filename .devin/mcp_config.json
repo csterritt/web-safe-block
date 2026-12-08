@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "kanzo": {
+      "url": "http://100.122.164.26:4242/mcp",
+      "transport": "http"
+    }
+  }
+}
