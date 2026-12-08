@@ -39,6 +39,7 @@ const LOGIN_BODY_LIMIT: usize = 4096;
 /// be read. Must be called inside a Tokio runtime: it spawns a background
 /// purge task that exits once the router and its state are dropped.
 pub fn build_router(config: Config, events: Arc<EventQueue>) -> Result<Router, String> {
+    config.limits.validate()?;
     let state = AppState::new(config, events);
     {
         let mut last = state.session_writes.try_lock().expect("uncontended");
@@ -402,6 +403,16 @@ fn spawn_purger(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zero count cap cannot be enforced, so build_router refuses it.
+    #[test]
+    fn build_router_rejects_zero_limits() {
+        let (_dir, state) = crate::test_support::state_with_alice(Duration::ZERO);
+        let mut config = Config::clone(&state.config);
+        config.limits.max_sessions = 0;
+        let err = build_router(config, Arc::new(EventQueue::new(1))).unwrap_err();
+        assert!(err.contains("max_sessions"), "{err}");
+    }
 
     /// The purger must not outlive the router's state: once it is the
     /// last holder of the config Arc, it exits and frees everything.

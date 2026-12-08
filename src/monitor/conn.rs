@@ -24,7 +24,6 @@ use crate::rate_limit::GlobalReserve;
 use crate::util::{LockExt, LogThrottle, log_err, rfc3339};
 
 use super::daily::RETAINED_DAYS;
-use super::queue::MAX_BATCH;
 use super::{EventQueue, MonitorListener, MonitorStream};
 
 const IDLE_CHECK: Duration = Duration::from_secs(1);
@@ -670,15 +669,12 @@ fn serve_monitor(
             out.push('\n');
         }
         stream.write_all(out.as_bytes())?;
-        // A full batch means more events are waiting; skip the probe wait so
-        // throughput keeps up. Residual risk: a client that closed mid-burst
-        // may have this full batch acked without ever reading it.
-        if batch.len() < MAX_BATCH {
-            // The write may have gone to a client that has since closed; wait
-            // for a possible reset so those events stay queued for the next
-            // monitor.
-            thread::sleep(PROBE_WAIT);
-        }
+        // Every batch waits for a possible reset before its events are
+        // marked consumed: a successful write only proves the bytes left
+        // this host, not that a client that has since closed read them.
+        // This caps drain at about MAX_BATCH events per PROBE_WAIT
+        // (~1000/s), still far above the audit stream's rate.
+        thread::sleep(PROBE_WAIT);
         half_closed |= read_eof(&mut *stream)?;
         events.ack(batch.last().map(|e| e.seq), dropped);
     }
@@ -805,6 +801,78 @@ mod tests {
         // The newest replayed day (10_000_000_000 - 1) formats in
         // full — 8-digit year, no panic, no truncation.
         assert_eq!(last_day, "27381040-01-26");
+        q.disconnect();
+    }
+
+    /// A monitor that fully closes just before a full batch drains must
+    /// not have unobserved events marked consumed: the probe wait after
+    /// every write gives the reset time to surface, so every queued
+    /// event is re-sent to the next monitor.
+    #[test]
+    fn monitor_full_close_before_full_batch() {
+        use crate::monitor::queue::MAX_BATCH;
+        use std::io::BufReader;
+        let queued = MAX_BATCH + 50;
+        let q = Arc::new(EventQueue::new(queued));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _monitor = spawn_monitor(MonitorListener::Tcp(listener), q.clone(), None).unwrap();
+        // Queue more than a full batch, then connect a monitor: it reads
+        // the daily_counts block and the first line of the burst — so a
+        // full batch was written — then closes with the rest unread, and
+        // the unread data makes the close a reset.
+        for i in 0..queued {
+            q.push(ev(&format!("/burst-{i}")));
+        }
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
+            "daily_counts"
+        );
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["path"],
+            "/burst-0"
+        );
+        drop(r);
+        drop(s);
+        // The dead monitor's slot frees once the write/probe fails.
+        let mut r2 = None;
+        for _ in 0..50 {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["kind"] == "daily_counts" {
+                r2 = Some(r);
+                break;
+            }
+            assert!(line.contains("already connected"), "{line}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut r2 = r2.expect("monitor slot never freed");
+        // Every queued event arrives, in order — none was acked unseen.
+        let mut got = Vec::new();
+        while got.len() < queued {
+            line.clear();
+            let n = r2.read_line(&mut line).unwrap();
+            assert!(n > 0, "monitor closed after {} events", got.len());
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["kind"] == "daily_counts" {
+                continue;
+            }
+            got.push(v["path"].as_str().unwrap().to_string());
+        }
+        for (i, path) in got.iter().enumerate() {
+            assert_eq!(path, &format!("/burst-{i}"));
+        }
         q.disconnect();
     }
 

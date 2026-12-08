@@ -597,6 +597,12 @@ fn serve(settings: Settings, config_path: &Path) -> ExitCode {
             settings.listen_addr
         ));
     }
+    // Only one serve may use a users.db at a time; the lock is held for
+    // the whole function, across the rt.block_on below.
+    let _db_lock = match users::lock_for_serve(&settings.users_db) {
+        Ok(f) => f,
+        Err(e) => return serve_fail(e),
+    };
     // Everything that can fail runs before the monitor socket is published:
     // users DB, TCP bind, router, then bind_monitor (which also cleans up a
     // stale unix socket). The guard unlinks a unix socket on shutdown.

@@ -23,9 +23,11 @@
 //!
 //! A connected monitor first receives one `daily_counts` line per
 //! retained day, then queued events as JSON lines, at most `MAX_BATCH`
-//! per write; events are marked consumed only once written and are
-//! re-reported if the connection drops unacknowledged. When the queue is
-//! full the oldest events are overwritten — counted as `dropped` for a
+//! per write; every write is followed by a short probe wait for a
+//! possible reset — a successful write is not proof of consumption — so
+//! events are re-reported if the connection drops unacknowledged (drain
+//! is capped near `MAX_BATCH` per probe wait, ~1000 events/s). When the
+//! queue is full the oldest events are overwritten — counted as `dropped` for a
 //! connected monitor, `dropped_unseen` otherwise. The day's per-kind
 //! counters live in memory only (`daily::DailyCounts`).
 

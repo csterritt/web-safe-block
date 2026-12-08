@@ -23,8 +23,15 @@ use crate::users::UserStore;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    /// At most this many live sessions; must be at least 1 — a zero cap
+    /// cannot be enforced (an empty map has no eviction victim, so zero
+    /// would silently admit one session anyway). See [`Limits::validate`].
     pub max_sessions: usize,
+    /// At most this many live sessions per user; must be at least 1, for
+    /// the same reason as `max_sessions`.
     pub max_sessions_per_user: usize,
+    /// At most this many client keys tracked by the failure ledger; must
+    /// be at least 1, for the same reason as `max_sessions`.
     pub max_failure_keys: usize,
     /// Total failed logins allowed across all clients inside
     /// `global_failure_window`; once spent, new attempts get 429 until the
@@ -75,6 +82,25 @@ pub struct Limits {
     /// Idle upstream connections kept per host, on top of the
     /// `max_upstream_requests` in-flight cap.
     pub upstream_pool_max_idle: usize,
+}
+
+impl Limits {
+    /// The count caps' nonzero invariant: `max_sessions`,
+    /// `max_sessions_per_user` and `max_failure_keys` must each be at
+    /// least 1 — a zero cap cannot be enforced, because an empty map has
+    /// no eviction victim and zero would silently behave like one.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("max_sessions", self.max_sessions),
+            ("max_sessions_per_user", self.max_sessions_per_user),
+            ("max_failure_keys", self.max_failure_keys),
+        ] {
+            if value == 0 {
+                return Err(format!("limits.{name} must be at least 1"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for Limits {
@@ -239,6 +265,52 @@ impl AppState {
             upstream_permits: Arc::new(tokio::sync::Semaphore::new(max_upstream_requests)),
             login_waiters: Arc::new(tokio::sync::Semaphore::new(max_login_waiters)),
             root_page,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_validate() {
+        assert!(Limits::default().validate().is_ok());
+        assert!(
+            Limits {
+                max_sessions: 1,
+                max_sessions_per_user: 1,
+                max_failure_keys: 1,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        for (field, l) in [
+            (
+                "max_sessions",
+                Limits {
+                    max_sessions: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_sessions_per_user",
+                Limits {
+                    max_sessions_per_user: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_failure_keys",
+                Limits {
+                    max_failure_keys: 0,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let err = l.validate().unwrap_err();
+            assert!(err.contains(field), "{err}");
         }
     }
 }

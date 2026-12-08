@@ -150,11 +150,13 @@ const ARGON2_T_COST: u32 = 3;
 const ARGON2_P_COST: u32 = 1;
 const ARGON2_OUT_LEN: usize = 32;
 
-/// Generous bounds on the parameters a stored credential may ask for:
-/// enough headroom for future cost upgrades, small enough that a corrupt
+/// Bounds on the parameters a stored credential may ask for: the memory
+/// ceiling is ~5x the generation cost (12 MiB), sized to the ~64 MiB
+/// memory budget of the target host — small enough that a corrupt
 /// database row or credential file cannot turn verification into a
-/// memory or CPU bomb.
-const MAX_STORED_M_COST_KIB: u32 = 1024 * 1024;
+/// memory or CPU bomb. Raising `ARGON2_M_COST_KIB` past this ceiling
+/// requires raising the ceiling deliberately.
+const MAX_STORED_M_COST_KIB: u32 = 64 * 1024;
 const MAX_STORED_T_COST: u32 = 16;
 const MAX_STORED_P_COST: u32 = 4;
 
@@ -586,6 +588,37 @@ pub fn open_for_remove(path: &Path) -> Result<Connection, String> {
 /// Open an existing database read-only for `list-users`.
 pub fn open_read_only(path: &Path) -> Result<Connection, String> {
     open(path, OpenKind::ReadOnly)
+}
+
+/// Exclusive lock on a users.db for `serve`: opens the sidecar
+/// `<db>.serve-lock` file next to the database — creating it mode 0600
+/// if missing, never following a symlink — and holds an flock on it. The
+/// returned [`std::fs::File`] is the guard: the lock releases when it
+/// drops. Only one `serve` may use a users.db at a time; administrative
+/// commands do not take this lock, and the lock file is never deleted.
+pub fn lock_for_serve(db: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut lock_name = db.as_os_str().to_os_string();
+    lock_name.push(".serve-lock");
+    let lock = PathBuf::from(lock_name);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock)
+        .map_err(|e| format!("cannot open {}: {e}", lock.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "users db {} is in use by another web-safe-block serve (lock file {}); \
+             only one serve may use a users.db at a time",
+            db.display(),
+            lock.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", lock.display())),
+    }
 }
 
 /// Remove the user `name` and their sessions; returns whether a row was deleted.
@@ -1077,6 +1110,40 @@ mod tests {
         ] {
             assert!(checked_phc(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn checked_phc_m_cost_ceiling() {
+        // Hand-built PHC strings (valid base64 salt and hash, t=1, p=1):
+        // checked_phc only parses, so the 64 MiB ceiling itself is what
+        // is under test — no Argon2 run happens.
+        let phc = |m| {
+            format!(
+                "$argon2id$v=19$m={m},t=1,p=1$\
+                 AAAAAAAAAAAAAAAAAAAAAA$\
+                 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            )
+        };
+        assert!(checked_phc(&phc(65_536)).is_ok());
+        assert!(matches!(
+            checked_phc(&phc(65_537)),
+            Err(password_hash::Error::ParamsInvalid)
+        ));
+    }
+
+    #[test]
+    fn lock_for_serve_excludes_a_second() {
+        let dir = TempDir::new("srvlock");
+        let db = dir.join("users.db");
+        let guard = lock_for_serve(&db).unwrap();
+        // flock is per open file description: a second open in this same
+        // process conflicts too.
+        let err = lock_for_serve(&db).unwrap_err();
+        assert!(err.contains("in use"), "{err}");
+        drop(guard);
+        let _guard = lock_for_serve(&db).unwrap();
+        // The lock file stays behind after the lock is released.
+        assert!(dir.join("users.db.serve-lock").exists());
     }
 
     #[test]

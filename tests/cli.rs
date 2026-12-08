@@ -831,3 +831,78 @@ mod pty {
         assert!(!dir.join(MONITOR_PASSPHRASE_FILE).exists());
     }
 }
+
+/// A second `serve` on the same users.db is refused by the `.serve-lock`
+/// sidecar; once the first exits, the lock is free again.
+#[test]
+fn cli_second_serve_same_users_db() {
+    let dir = config_dir();
+    assert!(
+        run_add_user(&dir, "alice Correct-Horse-Battery-42\n")
+            .status
+            .success()
+    );
+    edit_config(
+        &dir.join("config.toml"),
+        "listen_addr",
+        "listen_addr = \"127.0.0.1:0\"",
+    );
+    let mut first = bin()
+        .arg("serve")
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let sock = dir.join("monitor.sock");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "monitor socket never appeared"
+        );
+        assert!(first.try_wait().unwrap().is_none(), "serve exited early");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // A second serve with different ports but the same users.db fails.
+    let text = std::fs::read_to_string(dir.join("config.toml"))
+        .unwrap()
+        .replace("unix:monitor.sock", "unix:monitor2.sock");
+    std::fs::write(dir.join("config2.toml"), text).unwrap();
+    let out = bin()
+        .args(["-c", "config2.toml", "serve"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("in use"), "{stderr}");
+    assert!(stderr.contains("serve-lock"), "{stderr}");
+
+    first.kill().unwrap();
+    first.wait().unwrap();
+    // The lock released with the first serve's exit.
+    let mut second = bin()
+        .args(["-c", "config2.toml", "serve"])
+        .current_dir(&dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let sock2 = dir.join("monitor2.sock");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !sock2.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second monitor socket never appeared"
+        );
+        assert!(
+            second.try_wait().unwrap().is_none(),
+            "second serve exited early"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    second.kill().unwrap();
+    second.wait().unwrap();
+}
