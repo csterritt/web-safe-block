@@ -572,7 +572,11 @@ async fn front_page_message_shown() {
         h.get(header::CONTENT_TYPE).unwrap(),
         "text/html; charset=utf-8"
     );
-    assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(
+        h.get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=3600"
+    );
+    assert_eq!(h.get(header::VARY).unwrap(), "Cookie");
     assert_eq!(h.get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
     assert_eq!(h.get(header::REFERRER_POLICY).unwrap(), "no-referrer");
     assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
@@ -583,6 +587,10 @@ async fn front_page_message_shown() {
     // Non-root paths render per request with their own `next`.
     let resp = client.get(format!("{base}/wp-admin")).send().await.unwrap();
     assert_eq!(resp.status(), 401);
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
     let body = resp.text().await.unwrap();
     assert!(body.contains("<p>Site Description Here</p>"), "{body}");
     assert!(body.contains("name=\"next\" value=\"/wp-admin\""), "{body}");

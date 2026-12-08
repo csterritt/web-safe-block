@@ -26,9 +26,9 @@ use crate::monitor::EventKind;
 use crate::sessions::valid_session;
 use crate::state::AppState;
 use crate::util::{
-    LogThrottle, client_key, html_response, is_reserved_path, login_page, plain_response,
-    rewrite_cache_control, sanitize_next, sets_session_cookie, strip_forwarding_headers,
-    strip_hop_by_hop, strip_session_cookie,
+    LogThrottle, PUBLIC_CACHE_ONE_HOUR, client_key, html_response, is_reserved_path, login_page,
+    plain_response, rewrite_cache_control, sanitize_next, sets_session_cookie,
+    strip_forwarding_headers, strip_hop_by_hop, strip_session_cookie,
 };
 
 /// Burst-flood control for the upstream-failure log (transient upstream
@@ -61,11 +61,14 @@ pub(crate) async fn proxy_or_login(
         let pq = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
         // `/` is the common case: serve the page rendered at startup.
         if pq == "/" {
-            return with_outcome(
-                html_response(StatusCode::UNAUTHORIZED, state.root_page.clone()),
-                EventKind::LoginPage,
-                None,
+            let mut resp = html_response(StatusCode::UNAUTHORIZED, state.root_page.clone());
+            let h = resp.headers_mut();
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(PUBLIC_CACHE_ONE_HOUR),
             );
+            h.insert(header::VARY, HeaderValue::from_static("Cookie"));
+            return with_outcome(resp, EventKind::LoginPage, None);
         }
         let next = sanitize_next(pq);
         return with_outcome(

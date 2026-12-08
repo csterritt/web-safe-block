@@ -40,6 +40,7 @@ pub const LOGOUT_PATH: &str = "/__wsb/logout";
 /// The shared-secret header a CDN edge stamps on requests (Cloudflare
 /// Transform Rule) to prove they came through the edge. Never forwarded.
 pub const EDGE_AUTH_HEADER: &str = "x-wsb-edge-auth";
+pub(crate) const PUBLIC_CACHE_ONE_HOUR: &str = "public, max-age=3600";
 
 /// Every `name` cookie token in the Cookie header(s), in order — only the
 /// configured name is honoured (a tossed cookie under the other name is
