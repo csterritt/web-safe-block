@@ -205,7 +205,11 @@ fn parse_digest(text: &str) -> Result<[u8; 32], String> {
 /// Write the `sha256:<digest>` file for `secret` atomically (0600) with a
 /// rename onto `path`.
 pub fn write_secret_file(path: &Path, secret: &str) -> Result<(), String> {
-    let line = format!("{PREFIX}{}\n", digest_hex(&canonical_token(secret)));
+    let token = canonical_token(secret);
+    if token.is_empty() {
+        return Err("edge secret is empty".into());
+    }
+    let line = format!("{PREFIX}{}\n", digest_hex(&token));
     crate::passphrase_file::write_private_atomic(path, &line)
 }
 
@@ -245,6 +249,20 @@ mod tests {
             "{a}"
         );
         assert_ne!(a, b);
+    }
+
+    /// An empty or whitespace-only secret canonicalizes to nothing and
+    /// would let an empty X-WSB-Edge-Auth header pass — refused before
+    /// anything is written.
+    #[test]
+    fn write_rejects_empty_secret() {
+        let dir = temp_dir();
+        let path = dir.join(EDGE_SECRET_FILE);
+        for secret in ["", "  \t"] {
+            let err = write_secret_file(&path, secret).unwrap_err();
+            assert!(err.contains("empty"), "{err}");
+            assert!(!path.exists());
+        }
     }
 
     #[test]

@@ -46,6 +46,9 @@ pub async fn serve(
     limits: Limits,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    limits
+        .validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     tokio::pin!(shutdown);
     let mut make_service = router.into_make_service_with_connect_info::<SocketAddr>();
     let graceful = GracefulShutdown::new();
@@ -121,4 +124,25 @@ pub async fn serve(
     }
     drop(abort_tx);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An out-of-bounds Limits fails fast with InvalidInput instead of
+    /// deadlocking the accept loop on a zero-permit semaphore.
+    #[tokio::test]
+    async fn serve_rejects_invalid_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let limits = Limits {
+            max_connections: 0,
+            ..Default::default()
+        };
+        let err = serve(listener, Router::new(), limits, std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("max_connections"), "{err}");
+    }
 }

@@ -47,11 +47,16 @@ pub struct Limits {
     /// response headers haven't arrived by min(upstream_response_timeout,
     /// this), and a still-running response body errors when it fires.
     pub upstream_exchange_max: Option<Duration>,
-    /// At most this many requests are sent upstream concurrently.
+    /// At most this many requests are sent upstream concurrently. Zero is
+    /// allowed — the semaphore is try-acquired, so zero means "refuse",
+    /// not deadlock — but it must not exceed `Semaphore::MAX_PERMITS`.
     pub max_upstream_requests: usize,
-    /// How often sessions are reloaded from users.db and stale state purged.
+    /// How often sessions are reloaded from users.db and stale state
+    /// purged; must be nonzero, or the purger busy-loops.
     pub purge_interval: Duration,
-    /// At most this many logins wait for the Argon2 hash slot; the rest get 503.
+    /// At most this many logins wait for the Argon2 hash slot; the rest
+    /// get 503. Zero is allowed (every login gets 503) but it must not
+    /// exceed `Semaphore::MAX_PERMITS`.
     pub max_login_waiters: usize,
     /// A client connection's header read must complete within this long.
     pub header_read_timeout: Duration,
@@ -63,10 +68,14 @@ pub struct Limits {
     /// The login form body must arrive within this long.
     pub request_body_timeout: Duration,
     /// At most this many client connections are served at once; further
-    /// ones wait in the listen backlog.
+    /// ones wait in the listen backlog. Must be at least 1 — the accept
+    /// loop would wait on an empty semaphore forever — and no more than
+    /// `Semaphore::MAX_PERMITS`.
     pub max_connections: usize,
     /// Largest request-header block (start line + headers) a client may
-    /// send; larger ones get 431 and the connection is closed.
+    /// send; larger ones get 431 and the connection is closed. Must be
+    /// at least 1024 and no more than max_buf_size once clamped to
+    /// hyper's 8192 minimum.
     pub max_header_size: usize,
     /// Largest read buffer a client connection may grow; bounds the memory
     /// a keep-alive connection can pin with large headers.
@@ -85,10 +94,20 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The count caps' nonzero invariant: `max_sessions`,
-    /// `max_sessions_per_user` and `max_failure_keys` must each be at
-    /// least 1 — a zero cap cannot be enforced, because an empty map has
-    /// no eviction victim and zero would silently behave like one.
+    /// The bounds `serve()` silently depends on:
+    /// - `max_sessions`, `max_sessions_per_user` and `max_failure_keys`
+    ///   must each be at least 1 — a zero cap cannot be enforced, because
+    ///   an empty map has no eviction victim and zero would silently
+    ///   behave like one.
+    /// - `max_connections` must be in `1..=Semaphore::MAX_PERMITS`: zero
+    ///   deadlocks the accept loop, and `Semaphore::new` panics above
+    ///   `MAX_PERMITS`. The try-acquired `max_upstream_requests` and
+    ///   `max_login_waiters` may be zero (they just refuse) but share the
+    ///   upper bound.
+    /// - `purge_interval` must be nonzero, or the purger busy-loops.
+    /// - `max_header_size` must fit what hyper is actually configured
+    ///   with: at least 1024, at most `max_buf_size` clamped to hyper's
+    ///   8192 minimum.
     pub fn validate(&self) -> Result<(), String> {
         for (name, value) in [
             ("max_sessions", self.max_sessions),
@@ -98,6 +117,28 @@ impl Limits {
             if value == 0 {
                 return Err(format!("limits.{name} must be at least 1"));
             }
+        }
+        const MAX_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+        if self.max_connections == 0 {
+            return Err("limits.max_connections must be at least 1".into());
+        }
+        for (name, value) in [
+            ("max_connections", self.max_connections),
+            ("max_upstream_requests", self.max_upstream_requests),
+            ("max_login_waiters", self.max_login_waiters),
+        ] {
+            if value > MAX_PERMITS {
+                return Err(format!("limits.{name} must be at most {MAX_PERMITS}"));
+            }
+        }
+        if self.purge_interval.is_zero() {
+            return Err("limits.purge_interval must be nonzero".into());
+        }
+        let header_cap = self.max_buf_size.max(8192);
+        if !(1024..=header_cap).contains(&self.max_header_size) {
+            return Err(format!(
+                "limits.max_header_size must be in 1024..={header_cap}"
+            ));
         }
         Ok(())
     }
@@ -308,9 +349,86 @@ mod tests {
                     ..Default::default()
                 },
             ),
+            (
+                "max_connections",
+                Limits {
+                    max_connections: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "purge_interval",
+                Limits {
+                    purge_interval: Duration::ZERO,
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_header_size",
+                Limits {
+                    max_header_size: 1023,
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_header_size",
+                Limits {
+                    max_header_size: 16 * 1024 + 1,
+                    ..Default::default()
+                },
+            ),
         ] {
             let err = l.validate().unwrap_err();
             assert!(err.contains(field), "{err}");
         }
+        // Semaphore::new panics above MAX_PERMITS; only max_connections
+        // additionally rejects zero.
+        const MAX: usize = tokio::sync::Semaphore::MAX_PERMITS;
+        for (field, l) in [
+            (
+                "max_connections",
+                Limits {
+                    max_connections: MAX + 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_upstream_requests",
+                Limits {
+                    max_upstream_requests: MAX + 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_login_waiters",
+                Limits {
+                    max_login_waiters: MAX + 1,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let err = l.validate().unwrap_err();
+            assert!(err.contains(field), "{err}");
+        }
+        // Zero upstream/login caps mean "refuse", not deadlock.
+        assert!(
+            Limits {
+                max_upstream_requests: 0,
+                max_login_waiters: 0,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        // max_header_size may reach the clamped buffer cap.
+        assert!(
+            Limits {
+                max_header_size: 8192,
+                max_buf_size: 8192,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 }

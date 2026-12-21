@@ -160,22 +160,29 @@ async fn reject_cross_site(State(state): State<AppState>, req: Request, next: Ne
     next.run(req).await
 }
 
+/// Scrub guard for the buffered login form: declared before `next.run`,
+/// so its Drop — running after the handler's body copy is gone — zeroes
+/// the raw passphrase on normal return, cancellation, and unwind alike.
+/// try_into_mut succeeds only once this is the sole `Bytes` reference.
+struct ScrubOnDrop(axum::body::Bytes);
+
+impl Drop for ScrubOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut raw) = std::mem::take(&mut self.0).try_into_mut() {
+            raw.zeroize();
+        }
+    }
+}
+
 /// Buffer the login form within `request_body_timeout`, so a client that
 /// sends headers then stalls can't hold the connection.
 async fn login_body_deadline(State(limit): State<Duration>, req: Request, next: Next) -> Response {
     let (parts, body) = req.into_parts();
     match tokio::time::timeout(limit, axum::body::to_bytes(body, LOGIN_BODY_LIMIT)).await {
         Ok(Ok(bytes)) => {
-            let resp = next
-                .run(Request::from_parts(parts, Body::from(bytes.clone())))
-                .await;
-            // Best-effort scrub of the buffered login form: try_into_mut
-            // succeeds only once the handler's body copy is dropped and
-            // this is the sole reference.
-            if let Ok(mut raw) = bytes.try_into_mut() {
-                raw.zeroize();
-            }
-            resp
+            let guard = ScrubOnDrop(bytes);
+            next.run(Request::from_parts(parts, Body::from(guard.0.clone())))
+                .await
         }
         Ok(Err(e)) => {
             let e = e.into_inner();

@@ -153,8 +153,7 @@ pub(crate) async fn login(
     // CF-Connecting-IP values cannot multiply the daily guess count. It is
     // reserved before the per-IP entry so a refused attempt never inserts
     // or evicts anything in `failures`.
-    let global_t = match state.global_failures.lock_or_recover().reserve(
-        std::time::Instant::now(),
+    let global_t = match state.global_failures.lock_or_recover().reserve_now(
         state.config.limits.max_global_failures,
         state.config.limits.global_failure_window,
     ) {

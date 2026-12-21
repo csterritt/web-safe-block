@@ -131,6 +131,11 @@ impl EventQueue {
                 i.events.is_empty() && i.dropped == 0 && !stop.load(Ordering::SeqCst)
             })
             .unwrap_or_else(|e| e.into_inner());
+        // Woken by stop, not by events: nothing will be written, so do
+        // not clone a batch nor mark anything sent.
+        if stop.load(Ordering::SeqCst) {
+            return (Vec::new(), 0);
+        }
         let dropped = inner.dropped;
         let batch: Vec<Event> = inner.events.iter().take(MAX_BATCH).cloned().collect();
         if let Some(last) = batch.last() {

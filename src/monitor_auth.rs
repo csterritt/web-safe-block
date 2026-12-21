@@ -113,11 +113,9 @@ impl MonitorAuth {
 
     /// Reserve one failure-budget slot before an attempt is judged.
     pub(crate) fn reserve_failure(&self) -> crate::rate_limit::GlobalReserve {
-        self.failures.lock_or_recover().reserve(
-            std::time::Instant::now(),
-            self.max_failures,
-            MONITOR_AUTH_FAILURE_WINDOW,
-        )
+        self.failures
+            .lock_or_recover()
+            .reserve_now(self.max_failures, MONITOR_AUTH_FAILURE_WINDOW)
     }
 
     /// Refund a reservation whose attempt turned out not to be a failure.

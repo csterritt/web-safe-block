@@ -9,7 +9,7 @@ export const META = {
   outDir: '.',                            // generated files land in Notes/atlas/, next to this source
   stats: [
     { k: 'System', v: 'rust · axum 0.8 + hyper 1' },
-    { k: 'Source', v: '~13.4k src LOC · 278 tests' },
+    { k: 'Source', v: '~13.7k src LOC · 289 tests' },
     { k: 'Seats', v: '1 public port · 1 monitor' },
   ],
   intro: `_**This file is the living source of truth for the design.** The interactive atlas (\`atlas.html\`) is built from the same data; edit this file and rebuild, never the outputs._`,
@@ -50,6 +50,7 @@ export const META = {
     users.rs      users.db schema, phrase normalize/hash, UserStore
     monitor/      EventQueue + daily counters + monitor threads (mod, queue, daily, unix, conn)
     monitor_auth.rs monitor pass phrase file + verify
+    passphrase_file.rs owner-only file helpers: parent_dir · presence · sync_dir · write_private_atomic · single_line · parse_phc · write_monitor_file
     edge_auth.rs  edge secret digest file + fast verify
     settings.rs   config.toml: strict load + write_default
     test_support.rs shared test helpers (TempDir, AppState fixtures)
@@ -62,7 +63,7 @@ export const DECISIONS = [
   { axis: 'Runtime', decision: 'Rust + axum/hyper on one tokio runtime; the monitor accepts on its own OS thread and serves clients on further threads', adr: '—' },
   { axis: 'Credential', decision: 'User name + pass phrase; names are 1–64 printable ASCII, matched case-insensitively', adr: '[0001](./adr/0001-phrase-is-the-credential.md)' },
   { axis: 'Phrase storage', decision: 'Standard Argon2 PHC strings ($argon2id$v=19$m=12288,t=3,p=1$…) of the normalized phrase, looked up by user name — parameters are stored with each hash so cost upgrades do not break existing users; unknown names still cost one hash against a dummy PHC; ≥20 chars + digit + punctuation enforced at add time', adr: '[0001](./adr/0001-phrase-is-the-credential.md)' },
-  { axis: 'Sessions', decision: 'Write-through to a sessions table in users.db (SHA-256 of the token only), in-memory map as cache, 3/user and 10k total with earliest-created evicted; the db write lands before the map mutates; reload at startup and on the 60s purge tick picks up remove-user and re-enforces the caps (excess rows deleted, map swapped in only after); PRAGMA user_version stamps the schema — a db at another version is refused; only one serve may use a users.db at a time (flock on users.db.serve-lock)', adr: '[0006](./adr/0006-sessions-persisted.md)' },
+  { axis: 'Sessions', decision: 'Write-through to a sessions table in users.db (SHA-256 of the token only), in-memory map as cache, 3/user and 10k total with earliest-created evicted; the db write lands before the map mutates; reload at startup and on the 60s purge tick picks up remove-user and re-enforces the caps (excess rows deleted, map swapped in only after); PRAGMA user_version stamps the schema — a db at another version is refused; only one serve may use a users.db at a time (flock on <canonicalized users.db>.serve-lock, next to the symlink-resolved db; the lock file must be 0600 and owned by the serve user)', adr: '[0006](./adr/0006-sessions-persisted.md)' },
   { axis: 'Hash work', decision: 'Argon2 runs are serialized through hash_slot on the blocking pool — at most one ~12 MiB hash at a time across logins and monitor auth; edge verification is fast SHA-256 outside the slot', adr: '—' },
   { axis: 'Client IP', decision: 'CF-Connecting-IP is trusted only when the request carries one matching x-wsb-edge-auth (edge_secret present — a generated 256-bit secret stamped by a Transform Rule; the peer no longer matters) or, without that file, when the TCP peer is loopback — a trust any local process can claim. The file is loaded once at serve startup — malformed, unreadable or dangling-symlink fails closed; verification is one SHA-256 plus a constant-time compare, so wrong guesses cost the server almost nothing. Duplicate CF-Connecting-IP values fail closed to the peer; IPv6 values are canonicalized. serve warns while the file is absent', adr: '[0003](./adr/0003-trusted-edge-header.md)' },
   { axis: 'Config', decision: 'Every setting required; unknown keys rejected; relative users_db and unix monitor_addr paths resolve against the config file; session_ttl_secs bounded to 1s–10y', adr: '[0004](./adr/0004-strict-config.md)' },
@@ -424,6 +425,7 @@ export const HOW_HTML = `<div class="eyebrow">web-safe-block · v0.1</div><h1 cl
     users.rs      users.db schema (users + sessions) + phrase policy
     monitor/      EventQueue + daily counters + monitor threads
     monitor_auth.rs monitor pass phrase file + verify
+    passphrase_file.rs owner-only file helpers: parent_dir · presence · sync_dir · write_private_atomic · single_line · parse_phc · write_monitor_file
     edge_auth.rs  edge secret digest file + fast verify
     settings.rs   strict config.toml
     test_support.rs shared test helpers

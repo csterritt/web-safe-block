@@ -335,6 +335,9 @@ fn stream_monitor(mut s: impl std::io::Read + std::io::Write) -> ExitCode {
     loop {
         if line.is_empty() {
             match r.read_line(&mut line) {
+                // EOF before the first event line is an aborted session
+                // (server closed mid-authentication), not a clean close.
+                Ok(0) if !seen_data => return fail("monitor closed the connection"),
                 Ok(0) => return ExitCode::SUCCESS,
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,

@@ -195,6 +195,12 @@ pub fn load(path: &Path) -> Result<Settings, String> {
     if raw.max_connections == 0 {
         return Err(bad("max_connections must be at least 1".into()));
     }
+    if raw.max_connections > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(bad(format!(
+            "max_connections must be at most {}",
+            tokio::sync::Semaphore::MAX_PERMITS
+        )));
+    }
     if raw.upstream_max_buf_size < 8192 {
         return Err(bad("upstream_max_buf_size must be at least 8192".into()));
     }
@@ -413,6 +419,11 @@ mod tests {
             ("max_header_size", "max_header_size = 512", "1024"),
             ("max_header_size", "max_header_size = 32768", "max_buf_size"),
             ("max_connections", "max_connections = 0", "max_connections"),
+            (
+                "max_connections",
+                "max_connections = 9000000000000000000",
+                "max_connections",
+            ),
         ] {
             let err = load_str(&replace(key, line)).unwrap_err();
             assert!(err.contains(needle), "{line}: {err}");

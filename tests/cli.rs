@@ -258,6 +258,29 @@ fn cli_add_user() {
     );
 }
 
+/// `add-user` on more than one 8 KiB stdin buffer whose last line has no
+/// trailing newline: no panic, and every user lands. Blank lines pad the
+/// input past the buffer refill boundary without hashing or counting.
+#[test]
+fn cli_add_user_large_input_no_trailing_newline() {
+    let dir = config_dir();
+    let mut input = "\n".repeat(9000);
+    assert!(input.len() > 8192);
+    input.push_str("alice Correct-Horse-Battery-42\n");
+    input.push_str("bob Big-Secret-Phrase-Number-99!");
+    let out = run_add_user(&dir, &input);
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("added 2 user(s), skipped 0"), "{stderr}");
+    let store = UserStore::open(&dir.join(users::DB_FILE)).unwrap();
+    assert!(
+        store
+            .lookup("bob", "big-secret-phrase-number-99!")
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[test]
 fn cli_remove_user() {
     let dir = config_dir();
@@ -653,6 +676,48 @@ fn cli_monitor_tcp() {
         "stderr: {}",
         String::from_utf8_lossy(&out1.stderr)
     );
+}
+
+/// A monitor server that closes right after `auth_required` — before any
+/// event or error line — is an aborted session: nonzero exit with
+/// "monitor closed the connection", not a silent exit 0.
+#[test]
+fn cli_monitor_eof_during_auth() {
+    use std::io::{BufRead, Write};
+    let dir = config_dir();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    edit_config(
+        &dir.join("config.toml"),
+        "monitor_addr",
+        &format!("monitor_addr = \"127.0.0.1:{port}\""),
+    );
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.write_all(b"{\"kind\":\"auth_required\"}\n").unwrap();
+        let mut line = String::new();
+        let mut br = BufReader::new(&s);
+        br.read_line(&mut line).unwrap();
+        // Close without another word: authentication never completed.
+    });
+    let mut mon = bin()
+        .arg("monitor")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    mon.stdin
+        .take()
+        .unwrap()
+        .write_all(b"any phrase\n")
+        .unwrap();
+    let out = mon.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("monitor closed the connection"), "{stderr}");
 }
 
 /// `set-monitor-passphrase` on a real PTY: the prompt goes to stderr with

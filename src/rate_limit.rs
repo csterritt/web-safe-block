@@ -105,6 +105,13 @@ pub(crate) struct GlobalBudget {
 }
 
 impl GlobalBudget {
+    /// Reserve a slot at `Instant::now()` — sampled here, under the
+    /// caller's lock, so reservations stay in monotonic order in the
+    /// deque no matter which contender locked first.
+    pub(crate) fn reserve_now(&mut self, max: usize, window: Duration) -> GlobalReserve {
+        self.reserve(Instant::now(), max, window)
+    }
+
     /// Prune entries older than `window`, then reserve a slot for `now` or
     /// refuse when `max` are already held.
     pub(crate) fn reserve(&mut self, now: Instant, max: usize, window: Duration) -> GlobalReserve {

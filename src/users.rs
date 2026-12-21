@@ -99,18 +99,21 @@ pub const MIN_PHRASE_CHARS: usize = 20;
 /// stripped; it is normalized like a user pass phrase.
 pub const MIN_MONITOR_PHRASE_CHARS: usize = 32;
 
-fn strength_problem(chars: &[char], min_chars: usize, length: &str) -> Option<String> {
+fn strength_problem(
+    count: usize,
+    has_digit: bool,
+    has_punct: bool,
+    min_chars: usize,
+    length: &str,
+) -> Option<String> {
     let mut problems = Vec::new();
-    if chars.len() < min_chars {
-        problems.push(format!(
-            "at least {min_chars} {length} (has {})",
-            chars.len()
-        ));
+    if count < min_chars {
+        problems.push(format!("at least {min_chars} {length} (has {count})"));
     }
-    if !chars.iter().any(|c| c.is_ascii_digit()) {
+    if !has_digit {
         problems.push("a number".to_string());
     }
-    if !chars.iter().any(|c| c.is_ascii_punctuation()) {
+    if !has_punct {
         problems.push("a punctuation character".to_string());
     }
     if problems.is_empty() {
@@ -123,9 +126,25 @@ fn strength_problem(chars: &[char], min_chars: usize, length: &str) -> Option<St
 /// Problems with a normalized pass phrase under a minimum-length policy, or
 /// None if it is acceptable. Whitespace never counts toward the length: user
 /// pass phrases are memorable because of their words, not their spaces.
+///
+/// Single pass over the phrase — the secret is never copied into a
+/// heap `Vec` it would have to be zeroized out of.
 pub(crate) fn phrase_strength_problem(phrase: &str, min_chars: usize) -> Option<String> {
-    let chars: Vec<char> = phrase.chars().filter(|c| !c.is_whitespace()).collect();
-    strength_problem(&chars, min_chars, "non-whitespace characters")
+    let mut count = 0;
+    let mut has_digit = false;
+    let mut has_punct = false;
+    for c in phrase.chars().filter(|c| !c.is_whitespace()) {
+        count += 1;
+        has_digit |= c.is_ascii_digit();
+        has_punct |= c.is_ascii_punctuation();
+    }
+    strength_problem(
+        count,
+        has_digit,
+        has_punct,
+        min_chars,
+        "non-whitespace characters",
+    )
 }
 
 /// Problems with a pass phrase under the policy, or None if it is acceptable.
@@ -480,13 +499,21 @@ enum OpenKind {
     Serve,
 }
 
+const HINT: &str = "add users with: web-safe-block add-user < users.txt";
+
+fn missing_db(path: &Path) -> String {
+    format!("no users database at {}; {HINT}", path.display())
+}
+
+fn dangling_db(path: &Path) -> String {
+    format!("{} is a dangling symlink; {HINT}", path.display())
+}
+
 /// Every database open: busy timeout first, then validation (so a rejected
 /// database is never converted to WAL and gets no -wal/-shm files), then
 /// WAL and schema creation for the read-write paths.
 fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
     let cannot_open = |e: rusqlite::Error| format!("cannot open {}: {e}", path.display());
-    let hint = "add users with: web-safe-block add-user < users.txt";
-    let missing = || format!("no users database at {}; {hint}", path.display());
     match crate::passphrase_file::presence(path) {
         // A dangling symlink still resolves for open(): SQLite would create
         // the (uncontrolled) target, so refuse before touching the file.
@@ -496,12 +523,12 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
                     "{} is a dangling symlink; refusing to create the database through it",
                     path.display()
                 ),
-                _ => format!("{} is a dangling symlink; {hint}", path.display()),
+                _ => dangling_db(path),
             });
         }
         Ok(crate::passphrase_file::Presence::Missing) => match kind {
             OpenKind::Add => create_private_db(path)?,
-            _ => return Err(missing()),
+            _ => return Err(missing_db(path)),
         },
         Ok(crate::passphrase_file::Presence::Present) => {}
         Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
@@ -523,7 +550,7 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
                 .map_err(|e| {
                     if is_no_table(&e) {
                         match kind {
-                            OpenKind::Serve => missing(),
+                            OpenKind::Serve => missing_db(path),
                             _ => format!("{} does not contain a users table", path.display()),
                         }
                     } else {
@@ -537,7 +564,7 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(cannot_open)?;
-    if !users_info.is_empty() && version != SCHEMA_VERSION {
+    if (!users_info.is_empty() || !sessions_info.is_empty()) && version != SCHEMA_VERSION {
         return Err(format!(
             "{} has schema version {version}, expected {SCHEMA_VERSION}; stop serve, move users.db together with \
              users.db-wal and users.db-shm aside, and re-add users with: \
@@ -555,7 +582,7 @@ fn open(path: &Path, kind: OpenKind) -> Result<Connection, String> {
     }
     if matches!(kind, OpenKind::Serve | OpenKind::ReadOnly) && users == Some(0) {
         return Err(format!(
-            "users database {} has no users; {hint}",
+            "users database {} has no users; {HINT}",
             path.display()
         ));
     }
@@ -590,15 +617,27 @@ pub fn open_read_only(path: &Path) -> Result<Connection, String> {
     open(path, OpenKind::ReadOnly)
 }
 
-/// Exclusive lock on a users.db for `serve`: opens the sidecar
-/// `<db>.serve-lock` file next to the database — creating it mode 0600
-/// if missing, never following a symlink — and holds an flock on it. The
-/// returned [`std::fs::File`] is the guard: the lock releases when it
+/// Exclusive lock on a users.db for `serve`: the database must already
+/// exist (nothing is created for a missing or dangling-symlink db), then
+/// the sidecar `<db>.serve-lock` file is opened next to the canonicalized
+/// — symlinks resolved — database path, so two `serve` commands naming
+/// the same db through different symlink aliases contend on one lock.
+/// The lock file is created mode 0600 and never followed through a
+/// symlink; a pre-existing one must be 0600 and owned by the serve user.
+/// The returned [`std::fs::File`] is the guard: the lock releases when it
 /// drops. Only one `serve` may use a users.db at a time; administrative
 /// commands do not take this lock, and the lock file is never deleted.
 pub fn lock_for_serve(db: &Path) -> Result<std::fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut lock_name = db.as_os_str().to_os_string();
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    match crate::passphrase_file::presence(db) {
+        Ok(crate::passphrase_file::Presence::Present) => {}
+        Ok(crate::passphrase_file::Presence::Missing) => return Err(missing_db(db)),
+        Ok(crate::passphrase_file::Presence::DanglingSymlink) => return Err(dangling_db(db)),
+        Err(e) => return Err(format!("cannot open {}: {e}", db.display())),
+    }
+    let canonical =
+        std::fs::canonicalize(db).map_err(|e| format!("cannot open {}: {e}", db.display()))?;
+    let mut lock_name = canonical.as_os_str().to_os_string();
     lock_name.push(".serve-lock");
     let lock = PathBuf::from(lock_name);
     let file = std::fs::OpenOptions::new()
@@ -609,6 +648,24 @@ pub fn lock_for_serve(db: &Path) -> Result<std::fs::File, String> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&lock)
         .map_err(|e| format!("cannot open {}: {e}", lock.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", lock.display()))?;
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "lock file {} is accessible to other users (mode {:04o}); run: chmod 600 {}",
+            lock.display(),
+            meta.mode() & 0o777,
+            lock.display()
+        ));
+    }
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!(
+            "lock file {} is owned by uid {}, not the serve user",
+            lock.display(),
+            meta.uid()
+        ));
+    }
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
@@ -678,7 +735,7 @@ fn read_line_capped(input: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Res
         let room = MAX_LINE + 2 - buf.len();
         let n = match avail.iter().position(|b| *b == b'\n') {
             Some(i) if i < room => i + 1,
-            _ => room,
+            _ => room.min(avail.len()),
         };
         buf.extend_from_slice(&avail[..n]);
         input.consume(n);
@@ -1135,6 +1192,7 @@ mod tests {
     fn lock_for_serve_excludes_a_second() {
         let dir = TempDir::new("srvlock");
         let db = dir.join("users.db");
+        std::fs::write(&db, b"").unwrap();
         let guard = lock_for_serve(&db).unwrap();
         // flock is per open file description: a second open in this same
         // process conflicts too.
@@ -1144,6 +1202,72 @@ mod tests {
         let _guard = lock_for_serve(&db).unwrap();
         // The lock file stays behind after the lock is released.
         assert!(dir.join("users.db.serve-lock").exists());
+    }
+
+    /// No database, no lock file: serve must not leave a .serve-lock
+    /// behind for a db that was never there — and reports the standard
+    /// "add users" message `open()` would give.
+    #[test]
+    fn lock_for_serve_missing_db_creates_nothing() {
+        let dir = TempDir::new("srvlock-miss");
+        let db = dir.join("users.db");
+        let err = lock_for_serve(&db).unwrap_err();
+        assert!(err.contains("no users database"), "{err}");
+        assert!(err.contains("add-user"), "{err}");
+        assert!(!dir.join("users.db.serve-lock").exists());
+        // A missing parent directory reports the same, not a lock error.
+        let deep = dir.join("nope/users.db");
+        let err = lock_for_serve(&deep).unwrap_err();
+        assert!(err.contains("no users database"), "{err}");
+        assert!(!dir.join("nope").exists());
+    }
+
+    /// A dangling users.db symlink gets the open() refusal and no lock.
+    #[test]
+    fn lock_for_serve_dangling_symlink_creates_nothing() {
+        let dir = TempDir::new("srvlock-dangle");
+        let db = dir.join("users.db");
+        std::os::unix::fs::symlink(dir.join("gone.db"), &db).unwrap();
+        let err = lock_for_serve(&db).unwrap_err();
+        assert!(err.contains("dangling symlink"), "{err}");
+        assert!(!dir.join("users.db.serve-lock").exists());
+    }
+
+    /// Symlink aliases of the same db contend on the canonical path's
+    /// lock file, which is the one left on disk.
+    #[test]
+    fn lock_for_serve_symlink_alias_contends() {
+        let dir = TempDir::new("srvlock-alias");
+        let real = dir.join("real.db");
+        let alias = dir.join("alias.db");
+        std::fs::write(&real, b"").unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let _guard = lock_for_serve(&alias).unwrap();
+        assert!(dir.join("real.db.serve-lock").exists());
+        assert!(!dir.join("alias.db.serve-lock").exists());
+        let err = lock_for_serve(&alias).unwrap_err();
+        assert!(err.contains("in use"), "{err}");
+        // The real path contends on the same lock.
+        let err = lock_for_serve(&real).unwrap_err();
+        assert!(err.contains("in use"), "{err}");
+    }
+
+    /// A lock file left behind with group/other access is refused.
+    #[test]
+    fn lock_for_serve_rejects_permissive_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("srvlock-mode");
+        let db = dir.join("users.db");
+        std::fs::write(&db, b"").unwrap();
+        let lock = dir.join("users.db.serve-lock");
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = lock_for_serve(&db).unwrap_err();
+        assert!(err.contains("accessible to other users"), "{err}");
+        assert!(err.contains("chmod 600"), "{err}");
+        // Fixing the mode makes it usable again.
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _guard = lock_for_serve(&db).unwrap();
     }
 
     #[test]
@@ -1272,6 +1396,49 @@ mod tests {
         assert_eq!((added, skipped), (3, 1), "{err}");
         assert!(
             err.contains("line 2: skipped: longer than 1024 bytes"),
+            "{err}"
+        );
+        for n in ["alice", "e", "bob"] {
+            assert!(user_exists(&conn, n).unwrap(), "{n}");
+        }
+    }
+
+    /// A final line without a trailing newline is still a line.
+    #[test]
+    fn add_users_final_line_without_newline() {
+        let conn = mem_db();
+        let input = "alice Correct Horse Battery Staple 42!";
+        let mut err = Vec::new();
+        let (added, skipped) = add_users(&conn, input.as_bytes(), &mut err).unwrap();
+        assert_eq!(
+            (added, skipped),
+            (1, 0),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(user_exists(&conn, "alice").unwrap());
+    }
+
+    /// A tiny buffer splits every line across fill_buf boundaries; CRLF,
+    /// exactly-1024-byte, 1025-byte and unterminated final lines all
+    /// behave exactly as with one big slice.
+    #[test]
+    fn add_users_lines_split_across_buffer_boundaries() {
+        let conn = mem_db();
+        let edge = format!("e {}1!", "a".repeat(1020));
+        assert_eq!(edge.len(), 1024);
+        let over = format!("o {}1!", "a".repeat(1021));
+        assert_eq!(over.len(), 1025);
+        let input = format!(
+            "alice Correct Horse Battery Staple 42!\r\n{edge}\n{over}\nbob Correct Horse Battery Staple 42!"
+        );
+        let input = std::io::BufReader::with_capacity(7, std::io::Cursor::new(input.into_bytes()));
+        let mut err = Vec::new();
+        let (added, skipped) = add_users(&conn, input, &mut err).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!((added, skipped), (3, 1), "{err}");
+        assert!(
+            err.contains("line 3: skipped: longer than 1024 bytes"),
             "{err}"
         );
         for n in ["alice", "e", "bob"] {
@@ -1599,6 +1766,23 @@ mod tests {
             assert!(!Path::new(&format!("{}-wal", path.display())).exists());
             assert!(!Path::new(&format!("{}-shm", path.display())).exists());
         }
+    }
+
+    /// A `sessions`-only db still gets the version check: table presence,
+    /// not the users table, decides "this is our file".
+    #[test]
+    fn sessions_only_db_wrong_version_rejected() {
+        let (_dir, path) = versioned_db(
+            "CREATE TABLE sessions (
+                user_name TEXT NOT NULL,
+                cookie_string TEXT NOT NULL UNIQUE,
+                timestamp INTEGER NOT NULL,
+                created INTEGER NOT NULL
+            )",
+            99,
+        );
+        let err = open_for_add(&path).unwrap_err();
+        assert!(err.contains("schema version 99"), "{err}");
     }
 
     #[test]
