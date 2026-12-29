@@ -33,6 +33,30 @@ fn cli_usage() {
 }
 
 #[test]
+fn cli_version() {
+    let dir = TempDir::new();
+    let expected = format!("web-safe-block {}\n", env!("CARGO_PKG_VERSION"));
+    for args in [&["version"][..], &["--version"][..], &["-V"][..]] {
+        let out = bin().args(args).current_dir(&dir).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{args:?}");
+        assert!(out.stderr.is_empty(), "{args:?}");
+    }
+
+    let out = bin()
+        .args(["version", "extra"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"));
+
+    let out = bin().arg("--help").current_dir(&dir).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("version"));
+}
+
+#[test]
 fn cli_requires_config() {
     let dir = TempDir::new();
     for cmd in [

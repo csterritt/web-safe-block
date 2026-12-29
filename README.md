@@ -52,7 +52,7 @@ web-safe-block -c /etc/web-safe-block/config.toml serve
 
 #### Configuration
 
-Every command except `write-config` (`add-user`, `remove-user`, `list-users`, `set-monitor-passphrase`, `generate-edge-secret`, `monitor`, `serve`) validates the config file first, exiting with an error if it is missing, can't be parsed, is missing any setting, or contains an unknown one. Config files written before `max_header_size`, `max_buf_size`, `max_connections` or `upstream_max_buf_size` existed must add them (run `write-config` somewhere fresh to see the defaults). Edge authentication is never a config key: it is the `edge_secret` file created by `generate-edge-secret`. An existing config that still uses a TCP `monitor_addr` also needs a monitor pass phrase (`set-monitor-passphrase`) before `serve` will start.
+Every command except `write-config` and `version` (`add-user`, `remove-user`, `list-users`, `set-monitor-passphrase`, `generate-edge-secret`, `monitor`, `serve`) validates the config file first, exiting with an error if it is missing, can't be parsed, is missing any setting, or contains an unknown one. Config files written before `max_header_size`, `max_buf_size`, `max_connections` or `upstream_max_buf_size` existed must add them (run `write-config` somewhere fresh to see the defaults). Edge authentication is never a config key: it is the `edge_secret` file created by `generate-edge-secret`. An existing config that still uses a TCP `monitor_addr` also needs a monitor pass phrase (`set-monitor-passphrase`) before `serve` will start.
 
 | Setting | Default | Meaning |
 |---------------------|---------------------------|---|
@@ -114,6 +114,10 @@ Verification is a single SHA-256 plus a constant-time comparison — microsecond
 Runs the proxy. It exits with an error if the users database is missing or has no users, and it exits nonzero if the monitor accept loop dies — the gate shuts down rather than run without access reporting, so a `Restart=on-failure` supervisor brings it back. Users added while the server is running can log in right away. Logins are logged to stdout with the user name. Every log line emitted while serving is stamped `2026-12-01T12:00:00Z web-safe-block: …` (RFC 3339 UTC); CLI command output — usage, config errors, `add-user` reports — is not stamped.
 
 Visit `/__wsb/logout` to get a log-out button, or POST to it to end the session. Cross-site POSTs to `/__wsb/` endpoints are rejected. So are POSTs that carry neither `Sec-Fetch-Site` nor `Origin`; scripted clients (e.g. curl) must send `Sec-Fetch-Site: same-origin` or `none`, or an `Origin` matching the Host. A `GET /__wsb/login` (e.g. a bookmarked or reloaded page) redirects to `/`, which shows the login form until you are authenticated. The root page — including the `front_page_message` paragraph — is rendered once at startup and answered `Cache-Control: public, max-age=3600` with `Vary: Cookie`; other paths render it per request and stay `no-store`. Login form bodies are limited to 4 KiB.
+
+#### `version`
+
+`web-safe-block version` (also `-V` or `--version`) prints the program version and does not read a config file. The version comes from `version` in `Cargo.toml`; increment it there for new releases.
 
 #### Backups
 

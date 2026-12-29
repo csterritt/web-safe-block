@@ -50,7 +50,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 4. **Through to the app** — Once you're known, the gate rewrites and forwards — the app never sees the login dance. _(adds F, UP)_
 5. **Slowing down guessing** — Wrong phrase? Ten tries per quarter-hour per client — and each miss costs a second. _(adds R)_
 6. **Watching the door** — Every request leaves a one-line trace on the local monitor endpoint. _(adds EQ, MO)_
-7. **Running it** — Eight commands: write-config, add-user, remove-user, list-users, set-monitor-passphrase, generate-edge-secret, monitor, serve. _(adds OP, C)_
+7. **Running it** — Nine commands: write-config, add-user, remove-user, list-users, set-monitor-passphrase, generate-edge-secret, monitor, serve, version. _(adds OP, C)_
 8. **Not switched on** — Designed for, not built. _(adds WS)_
 9. **The whole system** — Everything at once, for free exploration.
 
@@ -226,7 +226,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 **What it does.** You, on the machine itself: writing the config, adding users by piping lines, starting the server, and tailing the monitor with the built-in monitor command.
 
-**How it's built.** Everything is one binary: `web-safe-block write-config | add-user | remove-user | list-users | set-monitor-passphrase | generate-edge-secret | monitor | serve`, plus `-c path` for a non-default `config.toml`. Watching is `web-safe-block monitor`, which answers auth_required when challenged (nc still works on TCP).
+**How it's built.** Everything is one binary: `web-safe-block write-config | add-user | remove-user | list-users | set-monitor-passphrase | generate-edge-secret | monitor | serve | version`, plus `-c path` for a non-default `config.toml`. Watching is `web-safe-block monitor`, which answers auth_required when challenged (nc still works on TCP).
 
 **Steps in execution.**
 
@@ -238,9 +238,9 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 
 #### C · CLI & config
 
-**In one line.** Eight commands and one strict config file.
+**In one line.** Nine commands and one strict config file.
 
-**What it does.** The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; set-monitor-passphrase stores the monitor credential hash; generate-edge-secret mints the edge secret; monitor tails the event stream; serve runs everything. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.
+**What it does.** The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; set-monitor-passphrase stores the monitor credential hash; generate-edge-secret mints the edge secret; monitor tails the event stream; serve runs everything; version prints the program version without reading a config file. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.
 
 **How it's built.** `src/main.rs` + `src/settings.rs`. Twelve settings, **all required, unknown keys denied**: users_db, listen_addr (a literal IP:port), upstream, front_page_message, session_ttl_secs (1s–10y), cookie_secure, monitor_addr (unix socket created 0600 — default unix:monitor.sock resolved next to the config — or loopback TCP), monitor_queue_len (≥1), max_header_size (1024–max_buf_size), max_buf_size (≥8192), max_connections (≥1), upstream_max_buf_size (≥8192 — a response header block that does not fit is cut off with 502). The old plaintext edge_secret key is rejected as unknown. Relative users_db resolves against the config file directory, as do the fixed-name `monitor-passphrase` and `edge_secret` files. The monitor file is one standard Argon2 PHC string (parameters encoded); the edge file is `sha256:` of a generated 256-bit secret. Both are written atomically 0600 with the directory entry synced for crash durability. A TCP monitor_addr refuses to start without the monitor file; a unix socket enforces it only when present — a dangling-symlink file is refused outright rather than treated as absent. The edge file is optional: it is loaded and validated once at startup — a malformed, unreadable or dangling-symlink file refuses serve — and verification is fast SHA-256 — no cache, no bootstrap window. The monitor phrase is normalized like user phrases (whitespace stripped, lower-cased) and needs ≥32 non-whitespace chars + digit + punctuation. config.toml itself is written **mode 0600**, and any file these commands open that is group/other-accessible earns a stderr warning, never a chmod.
 
@@ -254,6 +254,7 @@ Bounds, not dollars — this is one process on one box. Every in-memory structur
 6. **generate-edge-secret** — Generate a random 256-bit secret, print it once first, then write its sha256 digest to edge_secret (0600, atomic rename + dir sync; a failed write means the printed secret was never stored).
 7. **monitor** — Connect to monitor_addr (unix or TCP); answer auth_required when challenged (TTY echo-off or piped stdin); stream events to stdout.
 8. **serve** — Load config + users.db (must exist, be current schema, and be non-empty) + any monitor pass phrase file; edge_secret loads at startup; bind the public port and the monitor.
+9. **version** — Print the program version from Cargo.toml (no config file needed).
 
 **Questions.**
 
@@ -422,7 +423,7 @@ Reference by ID. ✓ resolved (with date) · otherwise open.
 ```
 web-safe-block/
   src/
-    main.rs       commands: write-config · add-user · remove-user · list-users · set-monitor-passphrase · generate-edge-secret · monitor · serve
+    main.rs       commands: write-config · add-user · remove-user · list-users · set-monitor-passphrase · generate-edge-secret · monitor · serve · version
     lib.rs        crate root: module wiring + re-exports
     app.rs        router, record_event middleware, 60s purger
     auth.rs       login/logout handlers

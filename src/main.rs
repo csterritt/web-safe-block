@@ -24,6 +24,7 @@ commands:
   generate-edge-secret    generate a random CDN edge secret, print it once, and store its digest
   monitor                 connect to monitor_addr and stream its JSON event lines to stdout
   serve                   run the proxy and the local monitor port
+  version                 show the program version
 
 The config file defaults to ./config.toml.";
 
@@ -32,6 +33,9 @@ fn main() -> ExitCode {
     if wants_help(&args) {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if args.len() == 1 && (args[0] == "-V" || args[0] == "--version") {
+        return print_version();
     }
     let Some((config_path, command, name)) = parse_args(args.into_iter()) else {
         eprintln!("{USAGE}");
@@ -50,6 +54,7 @@ fn main() -> ExitCode {
         ("generate-edge-secret", None) => with_settings(&config_path, generate_edge_secret),
         ("monitor", None) => with_settings(&config_path, monitor_client),
         ("serve", None) => with_settings(&config_path, |s| serve(s, &config_path)),
+        ("version", None) => print_version(),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -97,6 +102,11 @@ fn wants_help(args: &[std::ffi::OsString]) -> bool {
         }
     }
     false
+}
+
+fn print_version() -> ExitCode {
+    println!("web-safe-block {}", env!("CARGO_PKG_VERSION"));
+    ExitCode::SUCCESS
 }
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {

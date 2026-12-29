@@ -35,7 +35,7 @@ export const META = {
   weOwn: 'the gate: user-name + pass-phrase login, persisted sessions (write-through to users.db behind an in-memory map), the per-IP throttle, header scrub + forwarding-header rebuild, the bounded event queue and monitor thread, strict config loading, and the users.db schema plus pass-phrase strength policy.',
   filesystem: `web-safe-block/
   src/
-    main.rs       commands: write-config · add-user · remove-user · list-users · set-monitor-passphrase · generate-edge-secret · monitor · serve
+    main.rs       commands: write-config · add-user · remove-user · list-users · set-monitor-passphrase · generate-edge-secret · monitor · serve · version
     lib.rs        crate root: module wiring + re-exports
     app.rs        router, record_event middleware, 60s purger
     auth.rs       login/logout handlers
@@ -202,7 +202,7 @@ export const NODES = [
   { id: 'OP', code: 'O', name: 'Operator', short: 'OPERATOR', group: 'ops', gx: -1, gy: 1, w: 2, d: 2, h: 30, kind: 'screen',
     one: 'The person with shell access who owns the box.',
     what: 'You, on the machine itself: writing the config, adding users by piping lines, starting the server, and tailing the monitor with the built-in monitor command.',
-    how: 'Everything is one binary: <code>web-safe-block write-config | add-user | remove-user | list-users | set-monitor-passphrase | generate-edge-secret | monitor | serve</code>, plus <code>-c path</code> for a non-default <code>config.toml</code>. Watching is <code>web-safe-block monitor</code>, which answers auth_required when challenged (nc still works on TCP).',
+    how: 'Everything is one binary: <code>web-safe-block write-config | add-user | remove-user | list-users | set-monitor-passphrase | generate-edge-secret | monitor | serve | version</code>, plus <code>-c path</code> for a non-default <code>config.toml</code>. Watching is <code>web-safe-block monitor</code>, which answers auth_required when challenged (nc still works on TCP).',
     steps: [
       ['Configure', 'write-config emits a commented config.toml; refuses to overwrite.'],
       ['Populate', 'add-user reads "name pass phrase…" lines from stdin.'],
@@ -212,8 +212,8 @@ export const NODES = [
     ],
     cond: [] },
   { id: 'C', code: 'C', name: 'CLI & config', short: 'CLI+CONFIG', group: 'ops', gx: 2, gy: 0.5, w: 2.5, d: 2, h: 30, kind: 'cards',
-    one: 'Eight commands and one strict config file.',
-    what: 'The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; set-monitor-passphrase stores the monitor credential hash; generate-edge-secret mints the edge secret; monitor tails the event stream; serve runs everything. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.',
+    one: 'Nine commands and one strict config file.',
+    what: 'The whole control surface. write-config lays down a commented config.toml; add-user, remove-user and list-users maintain the phrase book; set-monitor-passphrase stores the monitor credential hash; generate-edge-secret mints the edge secret; monitor tails the event stream; serve runs everything; version prints the program version without reading a config file. The config is all-or-nothing: every setting must be present and no unknown keys are allowed.',
     how: '<code>src/main.rs</code> + <code>src/settings.rs</code>. Twelve settings, <mark>all required, unknown keys denied</mark>: users_db, listen_addr (a literal IP:port), upstream, front_page_message, session_ttl_secs (1s–10y), cookie_secure, monitor_addr (unix socket created 0600 — default unix:monitor.sock resolved next to the config — or loopback TCP), monitor_queue_len (≥1), max_header_size (1024–max_buf_size), max_buf_size (≥8192), max_connections (≥1), upstream_max_buf_size (≥8192 — a response header block that does not fit is cut off with 502). The old plaintext edge_secret key is rejected as unknown. Relative users_db resolves against the config file directory, as do the fixed-name <code>monitor-passphrase</code> and <code>edge_secret</code> files. The monitor file is one standard Argon2 PHC string (parameters encoded); the edge file is <code>sha256:<digesthex></code> of a generated 256-bit secret. Both are written atomically 0600 with the directory entry synced for crash durability. A TCP monitor_addr refuses to start without the monitor file; a unix socket enforces it only when present — a dangling-symlink file is refused outright rather than treated as absent. The edge file is optional: it is loaded and validated once at startup — a malformed, unreadable or dangling-symlink file refuses serve — and verification is fast SHA-256 — no cache, no bootstrap window. The monitor phrase is normalized like user phrases (whitespace stripped, lower-cased) and needs ≥32 non-whitespace chars + digit + punctuation. config.toml itself is written <mark>mode 0600</mark>, and any file these commands open that is group/other-accessible earns a stderr warning, never a chmod.',
     steps: [
       ['write-config', 'Emit defaults with comments; refuse to overwrite an existing file.'],
@@ -224,6 +224,7 @@ export const NODES = [
       ['generate-edge-secret', 'Generate a random 256-bit secret, print it once first, then write its sha256 digest to edge_secret (0600, atomic rename + dir sync; a failed write means the printed secret was never stored).'],
       ['monitor', 'Connect to monitor_addr (unix or TCP); answer auth_required when challenged (TTY echo-off or piped stdin); stream events to stdout.'],
       ['serve', 'Load config + users.db (must exist, be current schema, and be non-empty) + any monitor pass phrase file; edge_secret loads at startup; bind the public port and the monitor.'],
+      ['version', 'Print the program version from Cargo.toml (no config file needed).'],
     ],
     cond: [
       { q: 'Single config file, no environment overrides or flags — fine for a small self-hosted tool, or will it annoy deployment?', r: 'Fine — one strict config file, no env overrides or flags, stays the design (ADR 0004, 2026-11-23).' },
@@ -382,7 +383,7 @@ export const CH = [
       ['MO', 'EQ', 'mark consumed', { up_to: 4 }],
     ] },
   { id: 'operate', title: 'Running it', reveal: ['OP', 'C'],
-    lede: `Eight commands: write-config, add-user, remove-user, list-users, set-monitor-passphrase, generate-edge-secret, monitor, serve.`,
+    lede: `Nine commands: write-config, add-user, remove-user, list-users, set-monitor-passphrase, generate-edge-secret, monitor, serve, version.`,
     story: `<p>The operator <mark>manages users by piping lines</mark> — "name pass phrase words…" — into add-user; remove-user deletes the user and their sessions, and list-users shows who is in. serve refuses to start with no users at all.</p>`,
     flow: [
       ['OP', 'C', 'add-user <<EOF', { line: 'chris correct horse … 42!' }],
@@ -410,7 +411,7 @@ export const CH = [
 export const HOW_HTML = `<div class="eyebrow">web-safe-block · v0.1</div><h1 class="t">How it's built</h1><div class="sub">a small Rust gate in front of a softer app</div>
 <h3 class="sec">Filesystem</h3><pre>web-safe-block/
   src/
-    main.rs       write-config · add-user · remove-user · list-users · set-monitor-passphrase · generate-edge-secret · monitor · serve
+    main.rs       write-config · add-user · remove-user · list-users · set-monitor-passphrase · generate-edge-secret · monitor · serve · version
     lib.rs        crate root: module wiring + re-exports
     app.rs        router, event middleware, purger
     auth.rs       login/logout handlers
