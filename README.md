@@ -238,3 +238,63 @@ Checklist:
 #### Threat model and rotation
 
 A leaked `users.db` gives an attacker salted Argon2id hashes — offline guessing of weak phrases is possible, hence the strength rules — plus session hashes, which are *not* usable as cookies (the cookie is the raw token; only its SHA-256 is stored). To rotate a user, `remove-user name` then `add-user` with a new phrase: the phrase stops working immediately and a running `serve` drops their live sessions within 60 seconds (restart `serve` to drop them at once). If the db leaks, rotate every user.
+
+### Writing an app for web-safe-block
+
+An app behind `web-safe-block` is an ordinary local HTTP/1.1 service, with a few constraints and pitfalls worth designing around.
+
+#### Listener and isolation
+
+- **Speak plain HTTP/1.1 on loopback or a Unix socket.** Bind to `127.0.0.1:<port>` or (preferred on shared machines) a Unix domain socket at an absolute path (`unix:/absolute/path.sock`, mode `0660` in a group shared only with the gate's OS user). Do not terminate TLS in the app — TLS is terminated in front of `web-safe-block`.
+- **Serve from the root path.** `upstream` takes `http://host[:port]` (with no path prefix) or `unix:/absolute/path.sock`, and requests are forwarded with their original path intact.
+- **Run as a separate OS user** from `web-safe-block` — see [Run the protected app as a separate user](#run-the-protected-app-as-a-separate-user).
+
+#### CSRF protection, `Referrer-Policy`, and `Origin`
+
+`web-safe-block` only checks cross-site requests on its own `/__wsb/*` endpoints; your app is still responsible for CSRF protection on its own state-changing endpoints.
+
+A common pitfall when hardening an app's headers is combining `Referrer-Policy: no-referrer` with an `Origin` check:
+
+- Setting `Referrer-Policy: no-referrer` causes Chromium-based browsers (per the Fetch Standard) to send `Origin: null` even on **same-origin** `<form method="post">` submissions.
+- If your CSRF middleware checks `Origin` unconditionally — or checks `Sec-Fetch-Site` without returning early and falls through to `Origin` — `Origin: null` will not match your allowed origin and every same-origin form POST will fail with `403 Forbidden`.
+
+To avoid this:
+
+- Prefer `Referrer-Policy: same-origin` (or `strict-origin-when-cross-origin`) over `no-referrer` if your app validates `Origin` or `Referer`.
+- In CSRF middleware, check `Sec-Fetch-Site` first and **short-circuit (allow)** when it is `same-origin` or `none`, falling back to `Origin` / `Referer` only when `Sec-Fetch-Site` is absent.
+- When comparing `Origin` against the request's expected scheme and host, use `X-Forwarded-Proto` (which is `https` when `cookie_secure = true`) and `Host` / `X-Forwarded-Host` rather than your app's local `http://127.0.0.1` listener address.
+
+#### Headers, identity, and cookies
+
+- **Forwarding headers:** `web-safe-block` strips all incoming proxy/CDN forwarding headers (including `CF-Connecting-IP`, `Forwarded`, `X-Real-IP`, every `X-Forwarded-*`, and `X-WSB-Edge-Auth`) and sets `X-Forwarded-For` (client IP), `X-Forwarded-Proto` (`https` when `cookie_secure = true`, else `http`), and `X-Forwarded-Host`. The visitor's `Host` header is forwarded untouched, including over Unix sockets. Use these when building absolute URLs or redirects; do not read `CF-Connecting-IP` or `X-Real-IP`.
+- **No user identity header:** `web-safe-block` is an access gate, not an identity proxy — it does not pass the logged-in user name to the upstream. If your app needs per-user accounts or roles, manage them in the app itself.
+- **Cookies:** Your app may use its own cookies, except `wsb_session` and `__Host-wsb_session` (both are stripped from incoming requests and dropped from upstream `Set-Cookie` headers). Mark your app's cookies `Secure` when serving behind HTTPS (`cookie_secure = true`), even though the app itself receives plain HTTP from the gate.
+- **Hop-by-hop and `Expect`:** Hop-by-hop headers and `Expect: 100-continue` are stripped by the gate.
+
+#### Reserved paths and logout
+
+- Do not use `/robots.txt` (answered by the gate with `Disallow: /` and never forwarded) or any path with a `__wsb` segment (`/__wsb/...`, `/a/__wsb/b`, case-insensitively and after percent-decoding — answered `404` and never forwarded).
+- To add a log-out control inside your app, link to `/__wsb/logout` (which displays a log-out button) or submit a same-origin `<form method="post" action="/__wsb/logout">`.
+
+#### Unauthenticated and expired sessions (`fetch` / XHR)
+
+When a visitor has no valid session (including after a session expires or is revoked), `web-safe-block` answers **every** path with `401 Unauthorized` and an HTML login page — not JSON and not a `302` redirect.
+
+- Normal browser page navigations show the login form and redirect back to the requested path (`next`) after sign-in.
+- If your app makes background `fetch()` / XHR calls, check for `401` (or an unexpected `text/html` response) and reload or navigate the user to sign in again, rather than letting a JSON parser fail on the HTML login page.
+
+#### Caching, protocol limits, and timeouts
+
+- **Caching:** Every proxied response has its `Cache-Control` rewritten to include `private`, with `public`, `s-maxage`, `proxy-revalidate`, and CDN override headers (`CDN-Cache-Control`, `Cloudflare-CDN-Cache-Control`, `Surrogate-Control`) removed. Browser-private caching (`max-age`, `ETag`, `Last-Modified`, `no-store`) still works normally.
+- **No WebSockets or protocol upgrades:** Requests with an `Upgrade` header or `CONNECT` receive `501 Not Implemented` and are never forwarded. Use regular HTTP, polling, or Server-Sent Events (SSE) instead.
+- **No HTTP trailers or `OPTIONS *`:** Trailers are dropped in both directions; `OPTIONS *` returns `400 Bad Request`.
+- **Timeouts:** Upstream connects time out at 10s, response headers are due within 60s after the request body finishes uploading (`504`), and idle request/response streams time out after 60s (`408` on upload stall; response stream cut off on download stall). For SSE or other long-lived responses, send a keep-alive chunk or comment more often than every 60s. Drain request bodies promptly (writes to the upstream also have a 60s stall timeout).
+- **Size and concurrency caps:** Keep response header blocks well under `upstream_max_buf_size` (64 KiB default) and under ~100 header lines (otherwise `502`). Request headers are capped at `max_header_size` (16 KiB default, `431`). At most 256 upstream requests may be in flight concurrently (`503` above that), and `web-safe-block` pools HTTP/1.1 keep-alive connections (up to 32 idle per host for 30s).
+
+#### Debugging gate vs. app errors
+
+Use `web-safe-block monitor` to tell whether a failure came from the gate or your app:
+
+- `"kind":"proxied","status":403` means `web-safe-block` authenticated and forwarded the request and **your app** returned `403`.
+- `"kind":"forbidden"` means the gate rejected a cross-site POST to `/__wsb/*`.
+- `"kind":"edge_auth_failed"` means `edge_secret` is enabled and the request lacked a matching `X-WSB-Edge-Auth` header.

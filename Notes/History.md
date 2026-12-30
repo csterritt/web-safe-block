@@ -67,3 +67,23 @@ Timestamp,Level,Event Type,Replica ID,Log Connector ID,Hostname,Message,Extra Fi
 "2026-12-28T02:20:42Z","info","http","1f388a11-dc22-4ccf-aa3c-39ba41705c11","1f388a11-dc22-4ccf-aa3c-39ba41705c11","abox","POST https://links.cls.cloud/links HTTP/1.1","{""path"":""/links"",""originService"":""http://127.0.0.1:9091"",""host"":""links.cls.cloud""}"
 
 The "Network" tab in the browser seemed to indicate that the X-WSB-Edge-Auth header was sent with the INFO request.
+
+----
+
+## #59 Add a version
+
+- **ID:** 59
+- **Last Update:** 30 December 2026, 7:20 AM
+- **Tags:** none
+
+That I can increment for new releases. There should be a 'version' command that shows it
+
+----
+
+## #64 Document how to write a service to work with this
+
+- **ID:** 64
+- **Last Update:** 30 December 2026, 7:43 AM
+- **Tags:** none
+
+Please add a section to the README.md that details how to write an app that will work with this program. In particular, the recent issue with the link-saver code (see Notes/History.md) give indication of what needs to be described. Add anything else that is pertinent.
